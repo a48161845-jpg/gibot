@@ -1,12 +1,12 @@
+"""Расписание игр, календарь картинкой и опросы."""
+import asyncio
 import calendar
 import io
-import math
-import os
-import random
 import json
+import logging
+import os
 import re
-from datetime import datetime, timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram.exceptions import TelegramBadRequest
@@ -16,22 +16,22 @@ import config
 import db
 from core import cb, cmd, esc
 
+log = logging.getLogger("games")
+
 try:
     TZ = ZoneInfo(config.TZ_NAME)
 except ZoneInfoNotFoundError:
     # нет базы часовых поясов (например, Termux) — берём фиксированное смещение
     TZ = timezone(timedelta(hours=config.TZ_OFFSET_HOURS))
 FMT = "%Y-%m-%d %H:%M"
-KINDS = {"simple": "Простая", "bt": "ВТ", "mixed": "Смешанная"}
-ALIASES = {"simple": "simple", "простая": "simple", "bt": "bt", "вт": "bt", "mixed": "mixed", "смеш": "mixed", "смешанная": "mixed"}
 MONTHS = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 PALETTE = {
     "Стандарт": None, "Красный": (235, 87, 87), "Оранжевый": (242, 153, 74), "Жёлтый": (242, 201, 76),
     "Зелёный": (39, 174, 96), "Голубой": (86, 204, 242), "Синий": (47, 128, 237),
     "Фиолетовый": (155, 81, 224), "Розовый": (240, 98, 146), "Серый": (110, 110, 120),
 }
-DEFAULT_RGB = {"simple": (66, 135, 245), "bt": (235, 87, 87), "mixed": (160, 95, 230), "past": (80, 80, 90)}
 
 
 def now():
@@ -47,13 +47,12 @@ def parse_dt(d, t):
         if dt < n - timedelta(days=1):
             dt = dt.replace(year=n.year + 1)
         return dt
-    except Exception:
+    except ValueError:
         return None
 
 
-async def next_game(chat_id):
-    r = await db.one("SELECT * FROM games WHERE chat_id=? AND dt>=? ORDER BY dt LIMIT 1", (chat_id, now().strftime(FMT)))
-    return r
+async def upcoming(chat_id):
+    return await db.q("SELECT * FROM games WHERE chat_id=? AND dt>=? ORDER BY dt", (chat_id, now().strftime(FMT)))
 
 
 @cmd("+игра", perm="games")
@@ -63,25 +62,21 @@ async def c_add(m, args, bot):
     if not dt:
         return await m.reply("Формат: <code>+игра 17.10 20:00 описание</code>")
     descr = p[2] if len(p) > 2 else ""
-    kind = await db.get_setting(m.chat.id, "game_kind", "simple")
-    w = descr.split(None, 1)
-    if w and w[0].lower() in ALIASES:
-        kind = ALIASES[w[0].lower()]
-        descr = w[1] if len(w) > 1 else ""
-    await db.x("INSERT INTO games(chat_id,dt,descr,kind) VALUES(?,?,?,?)", (m.chat.id, dt.strftime(FMT), descr, kind))
-    await m.reply(f"✅ Игра добавлена: <b>{dt:%d.%m %H:%M}</b> ({KINDS[kind]}) {esc(descr)}")
+    await db.x("INSERT INTO games(chat_id,dt,descr) VALUES(?,?,?)", (m.chat.id, dt.strftime(FMT), descr))
+    await m.reply(f"✅ Игра добавлена: <b>{dt:%d.%m %H:%M}</b> {esc(descr)}")
+
+
+def _game_line(r):
+    dt = datetime.strptime(r["dt"], FMT)
+    return f"• {dt:%d.%m %H:%M} — {esc(r['descr'] or 'Голодные игры')}"
 
 
 @cmd(".расп")
 async def c_schedule(m, args, bot):
-    rows = await db.q("SELECT * FROM games WHERE chat_id=? AND dt>=? ORDER BY dt", (m.chat.id, now().strftime(FMT)))
+    rows = await upcoming(m.chat.id)
     if not rows:
         return await m.reply("Игр в расписании нет.")
-    lines = ["📅 <b>Расписание:</b>"]
-    for r in rows:
-        dt = datetime.strptime(r["dt"], FMT)
-        lines.append(f"• {dt:%d.%m %H:%M} — {esc(r['descr']) or '—'} ({KINDS.get(r['kind'], '')})")
-    await m.reply("\n".join(lines))
+    await m.reply("\n".join(["📅 <b>Расписание:</b>"] + [_game_line(r) for r in rows]))
 
 
 @cmd(".отменить", perm="games")
@@ -90,251 +85,227 @@ async def c_cancel(m, args, bot):
     dt = parse_dt(p[0], p[1]) if len(p) >= 2 else None
     if not dt:
         return await m.reply("Формат: <code>.отменить 17.10 20:00</code>")
-    r = await db.one("SELECT id FROM games WHERE chat_id=? AND dt=?", (m.chat.id, dt.strftime(FMT)))
-    if not r:
+    if not await db.x("DELETE FROM games WHERE chat_id=? AND dt=?", (m.chat.id, dt.strftime(FMT))):
         return await m.reply("Такой игры нет.")
-    await db.x("DELETE FROM games WHERE id=?", (r["id"],))
     await m.reply("🗑 Игра удалена.")
 
 
 # ---------- календарь ----------
-async def _color(chat_id, kind, default=None):
-    name = await db.get_setting(chat_id, f"col_{kind}", "Стандарт")
-    return PALETTE.get(name) or default or DEFAULT_RGB[kind]
-
-
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+THEMES = {  # цвета по времени года: фон (верх, низ), акцент заголовков, цвет дней с играми
+    "winter": {"name": "Зима", "emoji": "❄️", "bg": ((14, 24, 48), (30, 54, 92)), "accent": (150, 200, 255), "game": (52, 132, 240)},
+    "spring": {"name": "Весна", "emoji": "🌸", "bg": ((18, 44, 38), (38, 86, 66)), "accent": (255, 188, 214), "game": (226, 88, 144)},
+    "summer": {"name": "Лето", "emoji": "☀️", "bg": ((12, 52, 82), (26, 100, 128)), "accent": (255, 214, 110), "game": (236, 126, 44)},
+    "autumn": {"name": "Осень", "emoji": "🍂", "bg": ((40, 22, 16), (90, 48, 26)), "accent": (255, 190, 110), "game": (214, 100, 40)},
+}
+PAST_RGB = (92, 98, 112)
+
+
+def season_of(month):
+    return ("winter", "spring", "summer", "autumn")[month % 12 // 3]
+
+
+def shift_month(year, month, delta):
+    y, m = divmod(year * 12 + month - 1 + delta, 12)
+    return y, m + 1
+
+
+async def _month_games(chat_id, year, month):
+    y2, m2 = shift_month(year, month, 1)
+    return await db.q("SELECT dt,descr FROM games WHERE chat_id=? AND dt>=? AND dt<? ORDER BY dt",
+                      (chat_id, f"{year}-{month:02d}-01", f"{y2}-{m2:02d}-01"))
+
+
+_fonts = {}
 
 
 def _font(size, bold=True):
     from PIL import ImageFont
-    names = (["DejaVuSans-Bold.ttf"] if bold else []) + ["DejaVuSans.ttf"]
-    paths = [os.path.join(FONT_DIR, n) for n in names] + [
-        "/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]
-    for p in paths:
+    key = (size, bold)
+    if key not in _fonts:
+        name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
         try:
-            return ImageFont.truetype(p, size)
+            _fonts[key] = ImageFont.truetype(os.path.join(FONT_DIR, name), size)
         except OSError:
-            continue
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
+            log.warning("нет шрифта %s в папке fonts", name)
+            _fonts[key] = ImageFont.load_default(size=size)
+    return _fonts[key]
 
 
-def _month_range(year, month):
-    start = datetime(year, month, 1)
-    end = datetime(year + (month == 12), month % 12 + 1, 1)
-    return start.strftime(FMT), end.strftime(FMT)
-
-
-THEMES = {
-    "winter": {"name": "Зима", "emoji": "❄️", "bg": ((8, 18, 44), (52, 100, 150)), "cell": (255, 255, 255, 30),
-               "text": (228, 240, 255), "weekend": (255, 150, 182), "accent": (170, 215, 255),
-               "kinds": {"simple": (74, 168, 255), "bt": (255, 105, 150), "mixed": (170, 135, 255), "past": (96, 112, 145)}},
-    "spring": {"name": "Весна", "emoji": "🌸", "bg": ((18, 50, 42), (104, 168, 116)), "cell": (255, 255, 255, 36),
-               "text": (242, 252, 238), "weekend": (255, 150, 190), "accent": (255, 192, 216),
-               "kinds": {"simple": (52, 186, 118), "bt": (255, 105, 158), "mixed": (190, 128, 240), "past": (100, 132, 110)}},
-    "summer": {"name": "Лето", "emoji": "☀️", "bg": ((12, 84, 132), (255, 172, 92)), "cell": (0, 40, 72, 96),
-               "text": (255, 255, 255), "weekend": (255, 228, 120), "accent": (255, 224, 128),
-               "kinds": {"simple": (0, 168, 232), "bt": (255, 88, 78), "mixed": (170, 90, 232), "past": (84, 104, 124)}},
-    "autumn": {"name": "Осень", "emoji": "🍂", "bg": ((38, 18, 12), (160, 76, 30)), "cell": (255, 255, 255, 26),
-               "text": (255, 240, 218), "weekend": (255, 172, 112), "accent": (255, 192, 104),
-               "kinds": {"simple": (242, 152, 52), "bt": (222, 72, 52), "mixed": (176, 92, 164), "past": (122, 92, 74)}},
-}
-
-
-def season_of(month):
-    return "winter" if month in (12, 1, 2) else "spring" if month in (3, 4, 5) else "summer" if month in (6, 7, 8) else "autumn"
-
-
-def _lens(cx, cy, length, width, ang, n=14):
-    """Листик/лепесток: линза длиной length, повёрнутая на угол ang."""
-    pts = [(length * i / n, width * math.sin(math.pi * i / n)) for i in range(n + 1)]
-    pts += [(length * i / n, -width * math.sin(math.pi * i / n)) for i in range(n, -1, -1)]
-    ca, sa = math.cos(ang), math.sin(ang)
-    return [(cx + x * ca - y * sa, cy + x * sa + y * ca) for x, y in pts]
-
-
-def _decor(season, W, H, seed):
-    """Прозрачный слой с сезонным декором: снежинки / лепестки / солнце и блики / листья."""
+def render_calendar(year, month, games, today, game_rgb=None, past_rgb=None):
+    """Картинка месяца: ровная сетка, число в углу клетки, время игр — по центру. Рисуется в 2x и сжимается (гладкие края)."""
     from PIL import Image, ImageDraw
-    rnd = random.Random(seed)
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    if season == "winter":
-        for _ in range(80):
-            x, y, r = rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(2, 6)
-            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, rnd.randint(60, 150)))
-        for _ in range(10):
-            x, y, r, base = rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(16, 32), rnd.uniform(0, 1)
-            col = (255, 255, 255, rnd.randint(100, 180))
-            for k in range(3):
-                a = base + math.pi * k / 3
-                dx, dy = math.cos(a) * r, math.sin(a) * r
-                d.line((x - dx, y - dy, x + dx, y + dy), fill=col, width=3)
-                for s in (-1, 1):
-                    d.ellipse((x + s * dx - 3, y + s * dy - 3, x + s * dx + 3, y + s * dy + 3), fill=col)
-    elif season == "spring":
-        for _ in range(46):
-            x, y = rnd.uniform(0, W), rnd.uniform(0, H)
-            col = rnd.choice([(255, 183, 208), (255, 214, 226), (255, 255, 255), (250, 160, 190)]) + (rnd.randint(110, 200),)
-            d.polygon(_lens(x, y, rnd.uniform(22, 40), rnd.uniform(8, 14), rnd.uniform(0, 6.28)), fill=col)
-        for _ in range(6):
-            x, y = rnd.uniform(40, W - 40), rnd.uniform(20, H - 20)
-            for k in range(5):
-                a = 2 * math.pi * k / 5
-                d.polygon(_lens(x, y, 24, 10, a), fill=(255, 205, 225, 190))
-            d.ellipse((x - 6, y - 6, x + 6, y + 6), fill=(255, 220, 90, 230))
-    elif season == "summer":
-        for _ in range(22):
-            x, y, r = rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(14, 62)
-            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 240, 190, rnd.randint(18, 50)))
-        sx, sy = W - 112, 70
-        for k in range(12):
-            a = 2 * math.pi * k / 12
-            d.line((sx + math.cos(a) * 52, sy + math.sin(a) * 52, sx + math.cos(a) * 74, sy + math.sin(a) * 74),
-                   fill=(255, 226, 120, 215), width=6)
-        d.ellipse((sx - 40, sy - 40, sx + 40, sy + 40), fill=(255, 226, 120, 240))
-    else:
-        pal = [(214, 90, 36), (240, 152, 50), (182, 60, 40), (232, 192, 72), (150, 72, 30)]
-        for _ in range(40):
-            x, y, ln = rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(32, 54)
-            ang = rnd.uniform(0, 6.28)
-            d.polygon(_lens(x, y, ln, rnd.uniform(11, 18), ang), fill=rnd.choice(pal) + (rnd.randint(130, 210),))
-            d.line((x, y, x + math.cos(ang) * ln, y + math.sin(ang) * ln), fill=(90, 40, 20, 150), width=2)
-    return layer
-
-
-async def calendar_image(chat_id, year, month):
-    """Календарь текущего месяца в стиле времени года: дни с играми светятся, под числом — время игры."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
     th = THEMES[season_of(month)]
-    start, end = _month_range(year, month)
-    rows = await db.q("SELECT dt,kind FROM games WHERE chat_id=? AND dt>=? AND dt<? ORDER BY dt", (chat_id, start, end))
+    game_rgb, past_rgb = game_rgb or th["game"], past_rgb or PAST_RGB
     days = {}
-    for r in rows:
-        d0 = datetime.strptime(r["dt"], FMT)
-        days.setdefault(d0.day, (r["kind"], d0.strftime("%H:%M")))
-    colors = {k: await _color(chat_id, k, th["kinds"][k]) for k in ("simple", "bt", "mixed", "past")}
+    for r in games:
+        d = datetime.strptime(r["dt"], FMT)
+        days.setdefault(d.day, []).append(d.strftime("%H:%M"))
 
-    weeks = calendar.monthcalendar(year, month)
-    cell, pad, head = 132, 36, 206
-    W, H = pad * 2 + cell * 7, head + cell * len(weeks) + pad + 16
-    today = now().date()
+    weeks = calendar.Calendar().monthdatescalendar(year, month)
+    s = 2
+    cw, ch, gap, pad, top = 128, 112, 10, 36, 196
+    W = pad * 2 + cw * 7 + gap * 6
+    H = top + len(weeks) * (ch + gap) - gap + 92
 
-    def box(wi, di):
-        x0, y0 = pad + di * cell + 7, head + wi * cell + 7
-        return (x0, y0, x0 + cell - 14, y0 + cell - 14)
+    c1, c2 = th["bg"]
+    img = Image.composite(Image.new("RGB", (W * s, H * s), c2), Image.new("RGB", (W * s, H * s), c1),
+                          Image.linear_gradient("L").resize((W * s, H * s)))
+    d = ImageDraw.Draw(img, "RGBA")
 
-    def game_col(day):
-        is_past = datetime(year, month, day).date() < today
-        col = colors["past"] if is_past else colors[days[day][0]]
-        return tuple(int(c * (0.55 if is_past else 1.0)) for c in col), is_past
+    def text(x, y, value, size, fill, anchor="mm", bold=True):
+        d.text((x * s, y * s), value, font=_font(size * s, bold), fill=fill, anchor=anchor)
 
-    # фон: вертикальный градиент + сезонный декор
-    top, bottom = [Image.new("RGB", (W, H), c) for c in th["bg"]]
-    img = Image.composite(bottom, top, Image.linear_gradient("L").resize((W, H))).convert("RGBA")
-    decor = _decor(season_of(month), W, H, year * 100 + month)
-    alpha = decor.split()[3]
-    grid_box = (pad, head, W - pad, H - pad)  # внутри сетки декор приглушаем, чтобы цифры читались
-    alpha.paste(alpha.crop(grid_box).point(lambda v: int(v * 0.3)), grid_box)
-    decor.putalpha(alpha)
-    img = Image.alpha_composite(img, decor).convert("RGB")
+    def box(x0, y0, x1, y1, radius, **kw):
+        if "width" in kw:
+            kw["width"] *= s
+        d.rounded_rectangle((x0 * s, y0 * s, x1 * s, y1 * s), radius=radius * s, **kw)
 
-    # свечение дней с играми
-    glow = Image.new("RGB", (W, H), (0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    for wi, week in enumerate(weeks):
-        for di, day in enumerate(week):
-            if day in days:
-                col, is_past = game_col(day)
-                gd.rounded_rectangle(box(wi, di), radius=26, fill=col if is_past else tuple(min(255, int(c * 1.1)) for c in col))
-    img = ImageChops.add(img, glow.filter(ImageFilter.GaussianBlur(22)))
+    text(W / 2, 58, f"{MONTHS[month]} {year}", 52, (255, 255, 255))
+    text(W / 2, 108, f"Голодные игры · {th['name']}", 24, th["accent"], bold=False)
+    for i, wd in enumerate(WEEKDAYS):
+        text(pad + i * (cw + gap) + cw / 2, 166, wd, 24, (255, 150, 160) if i >= 5 else th["accent"])
 
-    # «стеклянные» плашки дней
-    over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    od = ImageDraw.Draw(over)
-    for wi, week in enumerate(weeks):
-        for di, day in enumerate(week):
-            if not day:
+    for row, week in enumerate(weeks):
+        for col, day in enumerate(week):
+            x, y = pad + col * (cw + gap), top + row * (ch + gap)
+            if day.month != month:  # дни соседних месяцев — бледные
+                box(x, y, x + cw, y + ch, 18, fill=(255, 255, 255, 8))
+                text(x + 16, y + 34, str(day.day), 24, (255, 255, 255, 60), "ls", bold=False)
                 continue
-            b = box(wi, di)
-            is_today = datetime(year, month, day).date() == today
-            ol = (255, 255, 255, 255) if is_today else None
-            if day in days:
-                col, _ = game_col(day)
-                od.rounded_rectangle(b, radius=26, fill=col + (255,), outline=ol, width=4)
-                od.rounded_rectangle((b[0] + 3, b[1] + 3, b[2] - 3, b[1] + (b[3] - b[1]) // 2), radius=22, fill=(255, 255, 255, 16))
-            else:
-                od.rounded_rectangle(b, radius=26, fill=th["cell"], outline=ol or (255, 255, 255, 46), width=4 if is_today else 1)
-    img = Image.alpha_composite(img.convert("RGBA"), over).convert("RGB")
-    d = ImageDraw.Draw(img)
+            times = days.get(day.day)
+            fill = (255, 255, 255, 26)
+            if times:
+                fill = (past_rgb if day < today else game_rgb) + (255,)
+            box(x, y, x + cw, y + ch, 18, fill=fill)
+            if day == today:
+                box(x, y, x + cw, y + ch, 18, outline=(255, 255, 255, 255), width=4)
+            color = (255, 170, 178) if col >= 5 and not times else (255, 255, 255)
+            text(x + 16, y + 40, str(day.day), 30, color, "ls")
+            if times:
+                shown = times[:2]
+                if len(times) > 2:
+                    shown = [times[0], f"ещё {len(times) - 1}"]
+                for i, t in enumerate(shown):
+                    text(x + cw / 2, y + (78 if len(shown) == 1 else 66 + i * 27), t,
+                         28 if len(shown) == 1 else 22, (255, 255, 255))
 
-    # шапка
-    d.text((W // 2 + 3, 67), f"{MONTHS[month]} {year}", fill=(0, 0, 0), font=_font(62), anchor="mm")
-    d.text((W // 2, 64), f"{MONTHS[month]} {year}", fill=(255, 255, 255), font=_font(62), anchor="mm")
-    d.text((W // 2, 118), f"—  {th['name']}  —", fill=th["accent"], font=_font(28, bold=False), anchor="mm")
-    d.line((pad + 60, 148, W - pad - 60, 148), fill=th["accent"], width=2)
-    for i, wd in enumerate(["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]):
-        d.text((pad + i * cell + cell // 2, 180), wd, fill=th["weekend"] if i >= 5 else th["accent"], font=_font(30), anchor="mm")
+    ly = H - 42
+    box(pad, ly - 13, pad + 26, ly + 13, 7, fill=game_rgb + (255,))
+    text(pad + 38, ly, "игра", 22, (255, 255, 255), "lm", bold=False)
+    box(pad + 130, ly - 13, pad + 156, ly + 13, 7, fill=past_rgb + (255,))
+    text(pad + 168, ly, "прошла", 22, (255, 255, 255), "lm", bold=False)
+    box(pad + 292, ly - 13, pad + 318, ly + 13, 7, outline=(255, 255, 255, 255), width=3)
+    text(pad + 330, ly, "сегодня", 22, (255, 255, 255), "lm", bold=False)
+    text(W - pad, ly, f"Игр в месяце: {len(games)}", 22, th["accent"], "rm")
 
-    for wi, week in enumerate(weeks):
-        for di, day in enumerate(week):
-            if not day:
-                continue
-            b = box(wi, di)
-            cx, cy = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
-            if day in days:
-                d.text((cx, cy - 14), str(day), fill=(255, 255, 255), font=_font(44), anchor="mm")
-                d.text((cx, cy + 30), days[day][1], fill=(255, 255, 255), font=_font(24, bold=False), anchor="mm")
-            else:
-                d.text((cx, cy), str(day), fill=th["weekend"] if di >= 5 else th["text"], font=_font(40), anchor="mm")
     buf = io.BytesIO()
-    img.save(buf, "PNG")
+    img.reduce(s).save(buf, "PNG")
     return buf.getvalue()
+
+
+_photo_cache = {}  # всё, что влияет на картинку -> file_id уже загруженной в Telegram
+
+
+async def _calendar(chat_id, year, month):
+    """(фото: file_id или файл, подпись, кнопки, ключ кэша)."""
+    games = await _month_games(chat_id, year, month)
+    today = now().date()
+    rgb = [PALETTE.get(await db.get_setting(chat_id, k, "Стандарт")) for k in ("col_game", "col_past")]
+    key = (year, month, today, tuple(g["dt"] for g in games), tuple(rgb))
+    photo = _photo_cache.get(key)
+    if not photo:  # рисуем в отдельном потоке, чтобы бот не «замирал»
+        png = await asyncio.to_thread(render_calendar, year, month, games, today, *rgb)
+        photo = BufferedInputFile(png, "calendar.png")
+
+    lines = [f"{THEMES[season_of(month)]['emoji']} <b>{MONTHS[month]} {year}</b>"]
+    lines += [_game_line(r) for r in games] or ["Игр в этом месяце нет."]
+    while len("\n".join(lines)) > 1000:  # режем по строкам, чтобы не порвать разметку
+        lines = lines[:-2] + ["…"]
+
+    def btn(label, y, m):
+        return InlineKeyboardButton(text=label, callback_data=f"cal:{y}:{m}")
+
+    prev, nxt = shift_month(year, month, -1), shift_month(year, month, 1)
+    kb = [[btn(f"◀️ {MONTHS[prev[1]]}", *prev), btn(f"{MONTHS[nxt[1]]} ▶️", *nxt)]]
+    if (year, month) != (today.year, today.month):
+        kb.append([btn("📍 Текущий месяц", today.year, today.month)])
+    return photo, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb), key
+
+
+def _remember_photo(key, msg):
+    photos = getattr(msg, "photo", None)
+    if photos:
+        if len(_photo_cache) > 100:
+            _photo_cache.clear()
+        _photo_cache[key] = photos[-1].file_id
 
 
 @cmd(".календарь")
 async def c_calendar(m, args, bot):
     n = now()
-    img = await calendar_image(m.chat.id, n.year, n.month)
-    start, end = _month_range(n.year, n.month)
-    rows = await db.q("SELECT dt,descr,kind FROM games WHERE chat_id=? AND dt>=? AND dt<? ORDER BY dt", (m.chat.id, start, end))
-    lines = [f"{THEMES[season_of(n.month)]['emoji']} <b>{MONTHS[n.month]} {n.year}</b>"]
-    for r in rows:
-        dt = datetime.strptime(r["dt"], FMT)
-        lines.append(f"• {dt:%d.%m %H:%M} — {esc(r['descr']) or KINDS.get(r['kind'], '')}")
-    if not rows:
-        lines.append("Игр в этом месяце нет.")
-    await m.answer_photo(BufferedInputFile(img, "calendar.png"), caption="\n".join(lines)[:1000])
+    year, month = n.year, n.month
+    if (args or "").strip().lower().startswith(("след", "+")):
+        year, month = shift_month(year, month, 1)
+    photo, caption, kb, key = await _calendar(m.chat.id, year, month)
+    _remember_photo(key, await m.answer_photo(photo, caption=caption, reply_markup=kb))
+
+
+@cb("cal")
+async def on_calendar(call, parts, bot):
+    year, month = int(parts[1]), int(parts[2])
+    if not 2000 <= year <= 2100 or not 1 <= month <= 12:
+        return await call.answer()
+    await call.answer()
+    photo, caption, kb, key = await _calendar(call.message.chat.id, year, month)
+    try:
+        msg = await call.message.edit_media(InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML"),
+                                            reply_markup=kb)
+        _remember_photo(key, msg)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            raise
 
 
 # ---------- опросы ----------
-class SafeDict(dict):
-    def __missing__(self, k):
-        return "{" + k + "}"
+PRIZE = "приз"  # служебный шаблон: опрос на приз, меняется в настройках опросов
+PRIZE_QUESTION = "🏆 Выберите приз за победу"
+PRIZE_OPTIONS = ["Антитаргет", "400 евро", "Преф"]
+
+
+async def prize_template(chat_id):
+    """Шаблон опроса на приз этого чата (создаётся со стандартными вариантами при первом обращении)."""
+    sql = "SELECT * FROM poll_tpl WHERE chat_id=? AND name=?"
+    row = await db.one(sql, (chat_id, PRIZE))
+    if not row:
+        await db.x("INSERT INTO poll_tpl(chat_id,name,question,options) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                   (chat_id, PRIZE, PRIZE_QUESTION, json.dumps(PRIZE_OPTIONS, ensure_ascii=False)))
+        row = await db.one(sql, (chat_id, PRIZE))
+    return row
 
 
 async def send_template(bot, chat_id, tpl, game=None):
-    target = chat_id
-    ch = await db.get_setting(chat_id, "poll_channel", "")
-    if ch:
-        target = int(ch)
-    info = SafeDict(time="", date="", desc="")
+    """Отправляет опрос по шаблону. Обычные шаблоны идут в привязанный канал, опрос на приз — в этот чат."""
+    prize = tpl["name"] == PRIZE
+    channel = "" if prize else await db.get_setting(chat_id, "poll_channel", "")
+    target = int(channel) if channel else chat_id
+    question = tpl["question"]
     if game:
         dt = datetime.strptime(game["dt"], FMT)
-        info = SafeDict(time=f"{dt:%H:%M}", date=f"{dt:%d.%m}", desc=game["descr"] or "")
-    question = tpl["question"].format_map(info)[:300]
+        info = (f"{dt:%H:%M}", f"{dt:%d.%m}", game["descr"] or "")
+    else:
+        info = ("", "", "")
+    for key, value in zip(("{time}", "{date}", "{desc}"), info):
+        question = question.replace(key, value)
     options = json.loads(tpl["options"])
     kw = dict(is_anonymous=bool(tpl["anon"]))
     if tpl["quiz"]:
-        kw.update(type="quiz", correct_option_id=min(tpl["correct"], len(options) - 1))
+        kw.update(type="quiz", correct_option_ids=[min(tpl["correct"], len(options) - 1)])
     else:
         kw.update(allows_multiple_answers=bool(tpl["multi"]))
-    msg = await bot.send_poll(target, question, options, **kw)
-    if await db.get_setting(chat_id, "auto_pin", "1") == "1":
+    msg = await bot.send_poll(target, question.strip()[:300] or "Опрос", options, **kw)
+    if prize or await db.get_setting(chat_id, "auto_pin", "1") == "1":  # опрос на приз закрепляется всегда
         await pin(bot, target, msg.message_id)
     return msg
 
@@ -343,19 +314,28 @@ async def pin(bot, chat_id, message_id):
     """Закрепляет сообщение; если у бота нет права закреплять — молча пропускает."""
     try:
         await bot.pin_chat_message(chat_id, message_id)
-    except Exception:
-        pass
+    except Exception as e:
+        log.info("pin failed: %s", e)
 
 
 @cmd(".опрос", perm="games")
 async def c_poll(m, args, bot):
     name = (args or "").strip()
+    if name.lower() == PRIZE:
+        return await c_prize(m, "", bot)
     tpl = await db.one("SELECT * FROM poll_tpl WHERE chat_id=? AND name=?", (m.chat.id, name))
     if not tpl:
-        rows = await db.q("SELECT name FROM poll_tpl WHERE chat_id=?", (m.chat.id,))
+        rows = await db.q("SELECT name FROM poll_tpl WHERE chat_id=? AND name<>? ORDER BY id", (m.chat.id, PRIZE))
         names = ", ".join(r["name"] for r in rows) or "нет шаблонов (создайте в .настройки → Опросы)"
         return await m.reply(f"Формат: <code>.опрос имя_шаблона</code>\nШаблоны: {esc(names)}")
-    await send_template(bot, m.chat.id, tpl, await next_game(m.chat.id))
+    games = await upcoming(m.chat.id)
+    await send_template(bot, m.chat.id, tpl, games[0] if games else None)
+
+
+@cmd(".приз", ".призы", perm="games")
+async def c_prize(m, args, bot):
+    games = await upcoming(m.chat.id)
+    await send_template(bot, m.chat.id, await prize_template(m.chat.id), games[0] if games else None)
 
 
 async def run_auto_polls(bot):
@@ -366,33 +346,22 @@ async def run_auto_polls(bot):
         if await db.get_setting(chat, "auto_polls", "1") != "1":
             continue
         timers = sorted({float(x) for x in (await db.get_setting(chat, "timers", "")).split(",") if x.strip()}, reverse=True)
-        tpls = await db.q("SELECT * FROM poll_tpl WHERE chat_id=? ORDER BY id", (chat,))
-        if not timers or not tpls:
+        if not timers:
+            continue
+        tpls = await db.q("SELECT * FROM poll_tpl WHERE chat_id=? AND name<>? ORDER BY id", (chat, PRIZE))
+        if not tpls:
             continue
         queue = await db.get_setting(chat, "queue", "0") == "1"
-        for g in await db.q("SELECT * FROM games WHERE chat_id=? AND dt>=?", (chat, n.strftime(FMT))):
+        for g in await upcoming(chat):
             left = (datetime.strptime(g["dt"], FMT) - n).total_seconds() / 3600
             for idx, h in enumerate(timers):
                 if not (h - 0.5 < left <= h):
                     continue
-                chosen = [tpls[idx % len(tpls)]] if queue else tpls
-                for t in chosen:
-                    if await db.one("SELECT 1 FROM poll_sent WHERE game_id=? AND tpl=? AND hours=?", (g["id"], t["name"], h)):
+                for t in [tpls[idx % len(tpls)]] if queue else tpls:
+                    # сначала отмечаем отправку: если отметка уже есть, опрос второй раз не уйдёт
+                    if not await db.x("INSERT INTO poll_sent VALUES(?,?,?) ON CONFLICT DO NOTHING", (g["id"], t["name"], h)):
                         continue
-                    await db.x("INSERT INTO poll_sent VALUES(?,?,?)", (g["id"], t["name"], h))
                     try:
                         await send_template(bot, chat, t, g)
                     except Exception:
-                        pass
-
-
-# ---------- опрос на приз ----------
-PRIZE_QUESTION = "🏆 Выберите приз за победу"
-PRIZE_OPTIONS = ["Антитаргет", "400 евро", "Преф"]
-
-
-@cmd(".приз", ".призы", perm="games")
-async def c_prize(m, args, bot):
-    """Отправляет в чат опрос на приз с тремя вариантами."""
-    msg = await bot.send_poll(m.chat.id, PRIZE_QUESTION, PRIZE_OPTIONS, is_anonymous=False, allows_multiple_answers=False)
-    await pin(bot, m.chat.id, msg.message_id)  # опрос на приз закрепляется всегда
+                        log.exception("auto poll failed")

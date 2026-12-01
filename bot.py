@@ -8,10 +8,15 @@ from aiogram.types import CallbackQuery, ChatJoinRequest, ChatMemberUpdated, Mes
 
 import config
 import db
-import blacklist, custom, economy, games, helpcmd, lists, moderation, settings, shop, snos, sync  # noqa: F401  (регистрируют команды)
+import blacklist, broadcast, games, helpcmd, lists, moderation, shop, snos  # noqa: F401  (регистрируют команды)
 import core
+import custom
+import economy
 import mtproto
 import premium_emoji
+import settings
+import sync
+import unreg
 from core import CB, PREFIXES, REG, canon, has_perm, mention
 
 logging.basicConfig(level=logging.INFO)
@@ -32,6 +37,9 @@ class Track(BaseMiddleware):
         return await handler(event, data)
 
 
+# «анрег» стоит первым: упоминания владельца удаляются до любой другой обработки (в том числе у отредактированных сообщений)
+for _event in (dp.message, dp.edited_message):
+    _event.outer_middleware(unreg.UnregMiddleware())
 dp.message.outer_middleware(Track())
 
 
@@ -61,10 +69,13 @@ async def on_message(m: Message, bot: Bot):
     token = text.split(None, 1)[0].lower()
     if token.startswith("/"):
         token = token.split("@")[0]
-    # команда должна начинаться с префикса (. ! / ,) либо с + или -
-    entry = REG.get(canon(token)) if token[0] in PREFIXES + "+-" else None
+    # команды (и встроенные, и свои) работают только с префиксом (. ! / ,) либо с + или -; обычный разговор бот не трогает
+    if token[0] not in PREFIXES + "+-":
+        await settings.handle_pending(m)  # ждём ответ на вопрос из настроек
+        return
+    entry = REG.get(canon(token))
     if not entry:
-        if await settings.handle_pending(m):  # ждём ответ на вопрос из настроек — он важнее триггеров
+        if await settings.handle_pending(m):  # ответ на вопрос из настроек важнее своих команд
             return
         await custom.run_custom(m, text, bot)
         return
@@ -116,7 +127,7 @@ async def chat_member(upd: ChatMemberUpdated, bot: Bot):
 
 async def main():
     await db.init()
-    await db.x("DELETE FROM poll_tpl WHERE name='приз' AND once=1")  # убираем автошаблон из прошлой версии
+    await db.warm()
     bot = Bot(config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     premium_emoji.install(bot)  # премиум-эмодзи из premium_emoji.py — во всех сообщениях и на кнопках
     core.BOT = bot

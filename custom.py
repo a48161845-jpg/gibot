@@ -1,19 +1,17 @@
-"""Свои команды (триггеры): слово или фраза -> ответ (текст или медиа).
+"""Свои команды: слово или фраза -> ответ (текст или медиа).
 
-Как в обычных ботах: триггер пишется как есть, регистр не важен, префикс (. ! / ,) необязателен.
-Режимы срабатывания: «начало» (сообщение начинается с триггера, остальное — аргументы),
-«точно» (сообщение целиком равно триггеру), «слово» (триггер встречается в тексте).
+Срабатывают только с префиксом (. ! / ,): «.гайд» отвечает, просто «гайд» в разговоре — нет. Регистр не важен.
+Режимы: «начало» (после триггера идут аргументы) и «точно» (сообщение целиком равно команде).
 """
 import re
-import time
 
 import config
 import db
 from core import PREFIXES, REG, canon, cmd, esc, hide_owner_tags, mention
 
-MODES = {"start": "в начале", "exact": "точно", "word": "в тексте"}
-MODE_WORDS = {"начало": "start", "точно": "exact", "слово": "word"}
-MODE_ORDER = ["start", "exact", "word"]
+MODES = {"start": "с аргументами", "exact": "точно"}
+MODE_WORDS = {"начало": "start", "точно": "exact"}
+MODE_ORDER = ["start", "exact"]
 
 VARS_HELP = """\
 <b>Переменные в ответе:</b>
@@ -24,7 +22,6 @@ VARS_HELP = """\
 <code>{points}</code> — баланс, <code>{team}</code> — команда, <code>{chat}</code>, <code>{date}</code>, <code>{time}</code>"""
 
 _cache = {}
-_last = {}
 
 
 def norm_trig(s):
@@ -78,11 +75,9 @@ def invalidate(chat_id):
 
 def _compile(trig, mode):
     words = r"\s+".join(re.escape(w) for w in trig.split())
-    pre = "[" + re.escape(PREFIXES) + "]*"
+    pre = "[" + re.escape(PREFIXES) + "]"  # префикс обязателен
     if mode == "exact":
         return re.compile(rf"^{pre}{words}$", re.I)
-    if mode == "word":
-        return re.compile(rf"(?<!\w){words}(?!\w)", re.I)
     return re.compile(rf"^{pre}{words}(?!\w)", re.I)
 
 
@@ -146,8 +141,10 @@ async def set_mode(chat_id, rid, mode):
 
 # ---------- срабатывание ----------
 async def run_custom(m, text, bot):
-    """Ищет подходящую команду в сообщении; True, если нашлась и выполнена."""
+    """Ищет свою команду в сообщении (только с префиксом); True, если нашлась и выполнена."""
     t = text.strip()
+    if not t or t[0] not in PREFIXES:
+        return False
     hit = None
     for r in await rows(m.chat.id):
         mo = r["rx"].search(t)
@@ -157,11 +154,6 @@ async def run_custom(m, text, bot):
     if not hit:
         return False
     r, args = hit
-    if r["mode"] == "word":  # реакция на слово в обычном тексте — не чаще раза в 5 секунд
-        k = (m.chat.id, r["trig"])
-        if time.time() - _last.get(k, 0) < 5:
-            return False
-        _last[k] = time.time()
     out = await render(m, r["text"], args) if r["text"] else ""
     kw = {"reply_to_message_id": m.reply_to_message.message_id} if m.reply_to_message else {}
     try:
@@ -210,7 +202,8 @@ def split_args(args):
 
 HOWTO = ("Формат: <code>+кмд триггер ответ</code> или ответом на сообщение: <code>+кмд триггер</code> (подойдёт и фото, гиф, стикер, файл, голосовое).\n"
          "Фраза — в кавычках: <code>+кмд \"кто тут\" Все тут</code>.\n"
-         "Режим первым словом: <code>+кмд точно привет Привет!</code> · <code>начало</code> (по умолчанию) · <code>точно</code> · <code>слово</code>.")
+         "Режим первым словом: <code>+кмд точно привет Привет!</code> · <code>начало</code> (по умолчанию) · <code>точно</code>.\n"
+         "Работает только с префиксом: <code>.привет</code>, <code>!привет</code>.")
 
 
 @cmd("+кмд", "+команда", perm="settings")
@@ -226,7 +219,7 @@ async def c_add(m, args, bot):
     if err or not (text or mtype):
         return await m.reply((f"❗ {err}\n\n" if err else "") + HOWTO + "\n\n" + VARS_HELP)
     upd = await save(m.chat.id, trig, text, mtype, fid, mode)
-    await m.reply(f"✅ Команда <code>{esc(trig)}</code> {'обновлена' if upd else 'создана'} (срабатывает: {MODES[mode]}"
+    await m.reply(f"✅ Команда <code>.{esc(trig)}</code> {'обновлена' if upd else 'создана'} ({MODES[mode]}"
                   + (f", {mtype}" if mtype else "") + ").")
 
 
@@ -251,6 +244,6 @@ async def c_list(m, args, bot):
     if not items:
         return await m.reply("Своих команд пока нет.\n\n" + HOWTO)
     await m.reply("🧩 <b>Свои команды:</b>\n" + "\n".join(
-        f"{i}. <code>{esc(r['trig'])}</code> · {MODES[r['mode']]} — " + (f"[{r['mtype']}] " if r["mtype"] else "")
+        f"{i}. <code>.{esc(r['trig'])}</code> · {MODES[r['mode']]} — " + (f"[{r['mtype']}] " if r["mtype"] else "")
         + esc(re.sub(r"<[^>]+>", "", r["text"])[:50]) for i, r in enumerate(items, 1))
         + "\n\nУдалить: <code>-кмд номер</code>. Всё остальное — в <code>.настройки</code> → Команды.")

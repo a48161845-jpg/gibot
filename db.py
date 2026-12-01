@@ -38,12 +38,12 @@ CREATE TABLE IF NOT EXISTS bank(user_id BIGINT PRIMARY KEY, home TEXT NOT NULL, 
 CREATE INDEX IF NOT EXISTS ix_bank_home ON bank(home);
 -- набранные списки: хранятся до конца игры, чтобы работали проверки (кик, запрет записи в две команды)
 CREATE TABLE IF NOT EXISTS done_lists(chat_id BIGINT, num INTEGER, ids TEXT, until DOUBLE PRECISION, PRIMARY KEY(chat_id,num));
--- заявки, пришедшие во время закрытого входа (20:00-21:00), бот примет их после 21:00
 -- что сейчас написано в канале баллов: по каждому сообщению и человеку (чтобы правки кэпов считались разницей)
 CREATE TABLE IF NOT EXISTS ch_points(chat_id BIGINT, msg_id BIGINT, user_id BIGINT, value DOUBLE PRECISION NOT NULL,
     PRIMARY KEY(chat_id,msg_id,user_id));
 -- как человек подписан в общем списке баллов: ник обновляется не чаще раза в 24 часа, вся работа идёт по id
 CREATE TABLE IF NOT EXISTS list_names(user_id BIGINT PRIMARY KEY, label TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL);
+-- заявки, пришедшие во время закрытого входа (20:00-21:00), бот примет их после 21:00
 CREATE TABLE IF NOT EXISTS join_queue(chat_id BIGINT, user_id BIGINT, ts DOUBLE PRECISION, PRIMARY KEY(chat_id,user_id));
 """
 
@@ -66,7 +66,7 @@ async def init(dsn=None):
     if not dsn:
         raise RuntimeError("Не задан DATABASE_URL (адрес онлайн-базы PostgreSQL) в .env")
     # statement_cache_size=0 — чтобы работало и через pgbouncer (Supabase, Neon и т.п.)
-    _pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5, statement_cache_size=0)
+    _pool = await asyncpg.create_pool(dsn, min_size=2, max_size=10, statement_cache_size=0)
     async with _pool.acquire() as c:
         await c.execute(SCHEMA)
 
@@ -96,33 +96,58 @@ async def x(sql, args=()):
         return 0
 
 
+async def many(sql, rows):
+    """Один запрос с пачкой значений (быстрее, чем цикл из отдельных запросов к онлайн-базе)."""
+    rows = list(rows)
+    if rows:
+        async with _pool.acquire() as c:
+            await c.executemany(_pg(sql), rows)
+
+
+# Настройки и meta читаются при каждой команде — держим их в памяти (бот один, пишет только он сам).
+_settings = {}
+_meta = {}
+
+
+async def warm():
+    """Подгружает в память настройки, мета и уже известных людей — первые сообщения после запуска идут без запросов."""
+    for r in await q("SELECT chat_id, key, value FROM settings"):
+        _settings[(r["chat_id"], r["key"])] = r["value"]
+    for r in await q("SELECT key, value FROM meta"):
+        _meta[r["key"]] = r["value"]
+    for r in await q("SELECT user_id, name, username FROM users"):
+        _seen[r["user_id"]] = (r["name"], r["username"])
+    # «основная команда» проставляется при первом появлении в чате команды — кэшируем только тех, у кого она уже есть
+    for r in await q("SELECT m.chat_id, m.user_id FROM members m JOIN bank b ON b.user_id=m.user_id AND b.home<>''"):
+        _mem.add((r["chat_id"], r["user_id"]))
+
+
 async def get_setting(chat_id, key, default=""):
-    r = await one("SELECT value FROM settings WHERE chat_id=? AND key=?", (chat_id, key))
-    return r["value"] if r and r["value"] is not None else default
+    v = _settings.get((chat_id, key))
+    return v if v is not None else default
 
 
 async def set_setting(chat_id, key, value):
-    await x(
-        "INSERT INTO settings(chat_id,key,value) VALUES(?,?,?) "
-        "ON CONFLICT(chat_id,key) DO UPDATE SET value=excluded.value",
-        (chat_id, key, str(value)),
-    )
+    value = str(value)
+    await x("INSERT INTO settings(chat_id,key,value) VALUES(?,?,?) "
+            "ON CONFLICT(chat_id,key) DO UPDATE SET value=excluded.value", (chat_id, key, value))
+    _settings[(chat_id, key)] = value
 
 
 async def del_setting(chat_id, key):
     await x("DELETE FROM settings WHERE chat_id=? AND key=?", (chat_id, key))
+    _settings.pop((chat_id, key), None)
 
 
 async def get_meta(key, default=""):
-    r = await one("SELECT value FROM meta WHERE key=?", (key,))
-    return r["value"] if r else default
+    v = _meta.get(key)
+    return v if v is not None else default
 
 
 async def set_meta(key, value):
-    await x(
-        "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, str(value)),
-    )
+    value = str(value)
+    await x("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    _meta[key] = value
 
 
 _seen = {}
@@ -130,16 +155,19 @@ _mem = set()
 
 
 async def touch_user(uid, name, username):
-    """Пишет в базу только если имя/ник изменились (не чаще, чем нужно)."""
-    key = (name, username)
-    if _seen.get(uid) == key:
+    """Пишет в базу только если имя/ник изменились."""
+    username = username.lower() if username else None
+    if _seen.get(uid) == (name, username):
         return
-    _seen[uid] = key
-    await x(
-        "INSERT INTO users(user_id,name,username) VALUES(?,?,?) "
-        "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, username=excluded.username",
-        (uid, name, username.lower() if username else None),
-    )
+    _seen[uid] = (name, username)
+    await x("INSERT INTO users(user_id,name,username) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, username=excluded.username", (uid, name, username))
+
+
+def cached_name(uid):
+    """Имя из памяти (или None) — без запроса к базе."""
+    r = _seen.get(uid)
+    return r[0] if r and r[0] else None
 
 
 async def add_member(chat_id, uid):

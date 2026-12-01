@@ -1,8 +1,7 @@
 import asyncio
-import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import blacklist
 import config
@@ -21,7 +20,8 @@ async def team_list_ids(chat_id):
 async def window_active(chat_id):
     window = int(await db.get_setting(chat_id, "kick_window", "60") or 60) * 60
     n = now()
-    for g in await db.q("SELECT dt FROM games WHERE chat_id=?", (chat_id,)):
+    since = (n - timedelta(minutes=config.GAME_LENGTH_MIN)).strftime(FMT)  # прошедшие игры не смотрим
+    for g in await db.q("SELECT dt FROM games WHERE chat_id=? AND dt>=?", (chat_id, since)):
         left = (datetime.strptime(g["dt"], FMT) - n).total_seconds()
         if -config.GAME_LENGTH_MIN * 60 <= left <= window:  # игра идёт GAME_LENGTH_MIN минут (20:00–21:00)
             return True
@@ -62,6 +62,9 @@ async def _kick_from(bot, chat, uids, text_fn, kicked, errors):
         try:
             mem = await bot.get_chat_member(chat, uid)
         except Exception:
+            continue
+        if mem.status in ("left", "kicked"):  # в базе числился, а в чате его уже нет — больше не проверяем
+            await db.remove_member(chat, uid)
             continue
         if mem.status not in ("member", "restricted"):
             continue
@@ -113,6 +116,36 @@ async def enforce_team(bot, chat_id):
             lambda who: f"🚪 {who} играет за {here['title']} / состоит в ней — исключён(а) из чата {other['title']} на время игры.",
             kicked, errors)
     return kicked, errors
+
+
+_enforce = {}  # chat -> [задача, нужен ли ещё один проход]
+
+
+def schedule_enforce(bot, chat_id):
+    """Проверка «чужих» перед игрой после записи в список: серия нажатий склеивается в один проход."""
+    if not config.team_key(chat_id):
+        return
+    st = _enforce.get(chat_id)
+    if st:
+        st[1] = True
+        return
+    st = _enforce[chat_id] = [None, False]
+
+    async def run():
+        try:
+            while True:
+                st[1] = False
+                try:
+                    await enforce_team(bot, chat_id)
+                except Exception:
+                    log.exception("enforce failed")
+                if not st[1]:
+                    break
+                await asyncio.sleep(2)
+        finally:
+            _enforce.pop(chat_id, None)
+
+    st[0] = asyncio.create_task(run())
 
 
 async def team_link(bot, target_key):
@@ -214,6 +247,13 @@ async def flush_join_queue(bot):
     """После 21:00 принимает заявки, пришедшие во время закрытого входа."""
     for r in await db.q("SELECT chat_id,user_id FROM join_queue"):
         await db.x("DELETE FROM join_queue WHERE chat_id=? AND user_id=?", (r["chat_id"], r["user_id"]))
+        key = config.team_key(r["chat_id"])
+        if key and await blacklist.is_blacklisted(key, r["user_id"]):  # попал в ЧС, пока ждал
+            try:
+                await bot.decline_chat_join_request(r["chat_id"], r["user_id"])
+            except Exception:
+                pass
+            continue
         if await window_active(r["chat_id"]) and r["user_id"] not in await team_list_ids(r["chat_id"]) \
                 and await belongs_to_other(r["chat_id"], r["user_id"]):
             try:
@@ -350,8 +390,6 @@ async def on_chat_member(upd, bot):
     key = config.team_key(upd.chat.id)
     uid = upd.new_chat_member.user.id
     st = upd.new_chat_member.status
-    if key and st in ("member", "restricted") and uid not in config.OWNER_IDS and await blacklist.reban(bot, key, uid):
-        return  # из ЧС, но оказался в чате — выгнан снова
     if st in ("member", "administrator", "creator", "restricted"):
         await db.touch_user(uid, upd.new_chat_member.user.full_name, upd.new_chat_member.user.username)
         await db.add_member(upd.chat.id, uid)
@@ -373,7 +411,7 @@ async def scheduler(bot):
         try:
             for t in config.TEAMS.values():
                 if t["chat_id"]:
-                    await enforce_team(bot, t["chat_id"])
+                    schedule_enforce(bot, t["chat_id"])
             await run_auto_polls(bot)
             await blacklist.process_week(bot)
             if not join_closed():
@@ -383,7 +421,7 @@ async def scheduler(bot):
             today = now().strftime("%Y-%m-%d")
             if now().hour >= config.DAILY_CHECK_HOUR and await db.get_meta("last_daily") != today:
                 await db.set_meta("last_daily", today)
-                await daily_check(bot)
+                asyncio.create_task(daily_check(bot))  # долгая сверка не должна задерживать остальные проверки
         except Exception:
             log.exception("scheduler error")
         await asyncio.sleep(60)

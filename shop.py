@@ -6,7 +6,7 @@ import db
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from core import cb, cmd, esc, fmt, mention, parse_num, user_name
-from economy import get_balance, refresh_channel, spend_points
+from economy import add_points, schedule_refresh, spend_points
 
 
 def _team(chat_id):
@@ -70,6 +70,11 @@ async def c_del(m, args, bot):
     await m.reply(f"🗑 Товар «{esc(target['name'])}» удалён. Остальные пронумерованы заново.")
 
 
+async def _has_warn(chat_id, uid):
+    return bool(await db.one("SELECT 1 FROM warns WHERE chat_id=? AND user_id=? AND (until IS NULL OR until>?)",
+                             (chat_id, uid, time.time())))
+
+
 async def _unwarn(chat_id, uid):
     r = await db.one("SELECT id FROM warns WHERE chat_id=? AND user_id=? AND (until IS NULL OR until>?) "
                      "ORDER BY id DESC LIMIT 1", (chat_id, uid, time.time()))
@@ -95,18 +100,20 @@ async def on_cb(call, parts, bot):
     key = _team(chat)
     if not it or not key:
         return await call.answer("Товар недоступен", show_alert=True)
-    if await get_balance(u.id) < it["price"]:
-        return await call.answer("Недостаточно баллов", show_alert=True)
     who = mention(u.id, u.full_name)
-    if is_auto(it["name"]):
-        if not await _unwarn(chat, u.id):
+    auto = is_auto(it["name"])
+    if auto and not await _has_warn(chat, u.id):
+        return await call.answer("У вас нет активных варнов.", show_alert=True)
+    if not await spend_points(u.id, it["price"]):  # атомарно: быстрые двойные нажатия не уведут баланс в минус
+        return await call.answer("Недостаточно баллов", show_alert=True)
+    if auto:
+        if not await _unwarn(chat, u.id):  # варн успели снять между проверкой и покупкой — баллы возвращаем
+            await add_points(u.id, it["price"], key)
             return await call.answer("У вас нет активных варнов.", show_alert=True)
-        await spend_points(u.id, it["price"])
         await call.message.answer(f"🛒 {who} купил(а) «{esc(it['name'])}» за {fmt(it['price'])}. Варн снят.")
     else:
-        await spend_points(u.id, it["price"])
         tags = await _shop_tags(chat)
         await call.message.answer(f"🛒 {who} купил(а) «{esc(it['name'])}» за {fmt(it['price'])}.\n"
                                   f"🖐 Выдать вручную: {' '.join(tags) if tags else 'админ'}")
-    await refresh_channel(bot)
+    schedule_refresh(bot)
     await call.answer("Покупка совершена ✅")

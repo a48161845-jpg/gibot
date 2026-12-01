@@ -98,6 +98,9 @@ def hide_owner_tags(text):
 
 
 async def user_name(uid):
+    name = db.cached_name(uid)
+    if name:
+        return name
     r = await db.one("SELECT name FROM users WHERE user_id=?", (uid,))
     return r["name"] if r and r["name"] else str(uid)
 
@@ -110,9 +113,19 @@ def is_owner(uid):
     return uid in config.OWNER_IDS
 
 
+_caps = {}  # (chat, user) -> права кэпа или None; сбрасывается при любом изменении кэпов
+
+
+def drop_caps_cache():
+    _caps.clear()
+
+
 async def get_caps(chat_id, uid):
-    r = await db.one("SELECT perms FROM caps WHERE chat_id=? AND user_id=?", (chat_id, uid))
-    return set(json.loads(r["perms"])) if r else None
+    key = (chat_id, uid)
+    if key not in _caps:
+        r = await db.one("SELECT perms FROM caps WHERE chat_id=? AND user_id=?", (chat_id, uid))
+        _caps[key] = frozenset(json.loads(r["perms"])) if r else None
+    return set(_caps[key]) if _caps[key] is not None else None
 
 
 async def has_perm(chat_id, uid, perm):

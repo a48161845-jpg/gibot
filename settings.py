@@ -10,10 +10,10 @@ from aiogram.types import InlineKeyboardMarkup as KB
 import config
 import custom
 import db
-from core import cb, cmd, esc, fmt, has_perm, hide_owner_tags, mention, parse_num
-from games import KINDS, PALETTE
+from core import cb, cmd, esc, has_perm, hide_owner_tags, mention, parse_num
+from games import PALETTE, PRIZE, prize_template
 
-PENDING = {}  # (chat, user) -> (action, arg, ts)
+PENDING = {}  # (chat, user) -> (действие, аргумент, время)
 TTL = 180
 
 # ключ -> (тип, подсказка)
@@ -48,8 +48,8 @@ MAIN_TEXT = """⚙️ <b>Настройки чата</b>
 Что есть в каждом разделе:
 
 💰 <b>Экономика</b> — приставка в имени, перевод баллов между участниками, лимит варнов, за сколько минут до игры бот исключает чужих, автоприём заявок.
-📅 <b>Календарь</b> — тип игры по умолчанию и цвета дней в картинке-календаре.
-📊 <b>Опросы</b> — канал для опросов, таймеры «за N часов до игры», шаблоны опросов, авто-режим и очередь.
+📅 <b>Календарь</b> — цвета дней с играми и прошедших игр в картинке-календаре.
+📊 <b>Опросы</b> — канал для опросов, таймеры «за N часов до игры», шаблоны опросов, опрос на приз, авто-режим и очередь.
 🏷 <b>Теги</b> — как бот зовёт всех командой <code>.тег</code>: сколько упоминаний в сообщении и пауза между ними.
 📝 <b>Тексты</b> — приветствие новичков, прощание и правила чата.
 🧩 <b>Команды</b> — свои команды-триггеры: слово или фраза → ответ (текст, фото, гиф, стикер…).
@@ -83,14 +83,10 @@ async def eco_screen(chat):
 
 
 async def cal_screen(chat):
-    kind = await S(chat, "game_kind", "simple")
-    cols = {k: await S(chat, f"col_{k}", "Стандарт") for k in ("simple", "bt", "mixed", "past")}
-    t = (f"📅 <b>Календарь и игры</b>\n\n• Тип игры по умолч.: {KINDS[kind]}\n• Цвет простых: {cols['simple']}\n"
-         f"• Цвет ВТ: {cols['bt']}\n• Цвет смешанных: {cols['mixed']}\n• Цвет прошедших: {cols['past']}")
-    return t, kb(grid([
-        B(text=f"Тип: {KINDS[kind]}", callback_data="st:kind"), B(text="🎨 Простые", callback_data="st:col:simple"),
-        B(text="🎨 ВТ", callback_data="st:col:bt"), B(text="🎨 Смеш.", callback_data="st:col:mixed"),
-        B(text="🎨 Прошл.", callback_data="st:col:past"), B(text="⬅️ Назад", callback_data="st:menu:main")]))
+    cols = {k: await S(chat, f"col_{k}", "Стандарт") for k in ("game", "past")}
+    t = f"📅 <b>Календарь</b>\n\n• Цвет дней с играми: {cols['game']}\n• Цвет прошедших игр: {cols['past']}"
+    return t, kb(grid([B(text="🎨 Игры", callback_data="st:col:game"), B(text="🎨 Прошедшие", callback_data="st:col:past"),
+                       B(text="⬅️ Назад", callback_data="st:menu:main")]))
 
 
 async def polls_screen(chat):
@@ -100,38 +96,45 @@ async def polls_screen(chat):
     t = (f"📢 <b>Канал и опросы</b>\n\n• Привязанный канал: {ch or 'не привязан'}\n• Авто-опросы: {onoff(auto)}\n"
          f"• Режим очереди: {onoff(queue)}\n• Автозакреп опросов: {onoff(pin)}\n\n"
          "Опросы шлются за N часов до игры по таймерам. С автозакрепом бот закрепляет каждый отправленный опрос "
-         "(ему нужно право закреплять сообщения). Опрос на приз <code>.приз</code> закрепляется всегда.")
+         "(ему нужно право закреплять сообщения). Опрос на приз (<code>.приз</code>) — такой же шаблон, он закрепляется всегда.")
     return t, kb(grid([
         B(text="🔗 Канал", callback_data="st:ask:poll_channel"), B(text="⏰ Таймеры", callback_data="st:timers"),
-        B(text="📝 Шаблоны", callback_data="st:tpls"), B(text=f"Авто: {'✅' if auto else '❌'}", callback_data="st:tog:auto_polls"),
+        B(text="📝 Шаблоны", callback_data="st:tpls"), B(text="🏆 Опрос на приз", callback_data="st:prize"),
+        B(text=f"Авто: {'✅' if auto else '❌'}", callback_data="st:tog:auto_polls"),
         B(text=f"Очередь: {'✅' if queue else '❌'}", callback_data="st:tog:queue"),
         B(text=f"📌 Закреп: {'✅' if pin else '❌'}", callback_data="st:tog:auto_pin"),
         B(text="⬅️ Назад", callback_data="st:menu:main")]))
 
 
 async def tpls_screen(chat):
-    rows = await db.q("SELECT name FROM poll_tpl WHERE chat_id=? ORDER BY id", (chat,))
-    btns = [B(text=r["name"], callback_data=f"st:tpl:{r['name']}") for r in rows]
+    rows = await db.q("SELECT id, name FROM poll_tpl WHERE chat_id=? AND name<>? ORDER BY id", (chat, PRIZE))
+    btns = [B(text=r["name"], callback_data=f"st:tpl:{r['id']}") for r in rows]
     btns += [B(text="➕ Новый", callback_data="st:ask:tpl_new"), B(text="⬅️ Назад", callback_data="st:menu:polls")]
     return "📝 <b>Редактор шаблонов:</b>\nВыберите шаблон для изменения:", kb(grid(btns))
 
 
-async def tpl_screen(chat, name):
-    r = await db.one("SELECT * FROM poll_tpl WHERE chat_id=? AND name=?", (chat, name))
+async def tpl_screen(chat, tid):
+    r = await db.one("SELECT * FROM poll_tpl WHERE chat_id=? AND id=?", (chat, tid))
     if not r:
         return await tpls_screen(chat)
+    prize = r["name"] == PRIZE
     opts = json.loads(r["options"])
-    t = (f"✏️ <b>{esc(name)}</b>\n❓ Вопрос: {esc(r['question'])}\nТип: {'🎯 Викторина' if r['quiz'] else '📊 Обычный'}\n"
+    title = "🏆 Опрос на приз" if prize else esc(r["name"])
+    t = (f"✏️ <b>{title}</b>\n❓ Вопрос: {esc(r['question'])}\nТип: {'🎯 Викторина' if r['quiz'] else '📊 Обычный'}\n"
          f"Anon: {'✅' if r['anon'] else '❌'} | Multi: {'✅' if r['multi'] else '❌'}\n"
-         + "\n".join(f"{i + 1}. {esc(o)}" for i, o in enumerate(opts)))
-    n = name
-    return t, kb(grid([
-        B(text="Имя", callback_data=f"st:ask:tplname:{n}"), B(text="Вопрос", callback_data=f"st:ask:tplq:{n}"),
-        B(text="📊 Обычный" if r["quiz"] else "🎯 Викторина", callback_data=f"st:tq:{n}"),
-        B(text="📋 Варианты", callback_data=f"st:ask:tplo:{n}"),
-        B(text=f"Anon: {'✅' if r['anon'] else '❌'}", callback_data=f"st:ta:{n}"),
-        B(text=f"Multi: {'✅' if r['multi'] else '❌'}", callback_data=f"st:tm:{n}"),
-        B(text="🗑 Удалить", callback_data=f"st:tdel:{n}"), B(text="⬅️ Назад", callback_data="st:tpls")]))
+         + "\n".join(f"{i + 1}. {esc(o)}" for i, o in enumerate(opts))
+         + ("\n\nОтправляется командой <code>.приз</code> в этот чат и всегда закрепляется." if prize else ""))
+    n = r["id"]
+    rows = [] if prize else [B(text="Имя", callback_data=f"st:ask:tplname:{n}")]
+    rows += [B(text="Вопрос", callback_data=f"st:ask:tplq:{n}"),
+             B(text="📊 Обычный" if r["quiz"] else "🎯 Викторина", callback_data=f"st:tq:{n}"),
+             B(text="📋 Варианты", callback_data=f"st:ask:tplo:{n}"),
+             B(text=f"Anon: {'✅' if r['anon'] else '❌'}", callback_data=f"st:ta:{n}"),
+             B(text=f"Multi: {'✅' if r['multi'] else '❌'}", callback_data=f"st:tm:{n}")]
+    if not prize:
+        rows.append(B(text="🗑 Удалить", callback_data=f"st:tdel:{n}"))
+    rows.append(B(text="⬅️ Назад", callback_data="st:menu:polls" if prize else "st:tpls"))
+    return t, kb(grid(rows))
 
 
 async def timers_screen(chat):
@@ -156,9 +159,9 @@ async def texts_screen(chat):
 
 async def cmds_screen(chat):
     items = sorted(await custom.rows(chat), key=lambda r: r["trig"])
-    t = ("🧩 <b>Свои команды</b>\n\nСлово или фраза → ответ бота. Регистр и префикс (. ! / ,) не важны.\n"
+    t = ("🧩 <b>Свои команды</b>\n\nКоманда с префиксом (. ! / ,) → ответ бота: «.гайд». Без префикса бот молчит, регистр не важен.\n"
          "Нажмите на команду, чтобы сменить режим или удалить; ➕ — создать новую.\n"
-         + ("\n" + "\n".join(f"• <code>{esc(r['trig'])}</code> · {custom.MODES[r['mode']]}" for r in items) if items else "\nПока пусто."))
+         + ("\n" + "\n".join(f"• <code>.{esc(r['trig'])}</code> · {custom.MODES[r['mode']]}" for r in items) if items else "\nПока пусто."))
     btns = [B(text=r["trig"][:30], callback_data=f"st:cmdv:{r['rid']}") for r in items]
     btns += [B(text="➕ Новая", callback_data="st:ask:cmd_new"), B(text="⬅️ Назад", callback_data="st:menu:main")]
     return t, kb(grid(btns))
@@ -169,10 +172,9 @@ async def cmd_screen(chat, rid):
     if not r:
         return await cmds_screen(chat)
     body = esc(re.sub(r"<[^>]+>", "", r["text"])[:300]) or "—"
-    t = (f"🧩 <b>{esc(r['trig'])}</b>\nСрабатывает: <b>{custom.MODES[r['mode']]}</b>"
+    t = (f"🧩 <b>.{esc(r['trig'])}</b>\nСрабатывает: <b>{custom.MODES[r['mode']]}</b>"
          f"{' · ' + r['mtype'] if r['mtype'] else ''}\n\n{body}\n\n"
-         "<i>в начале — сообщение начинается с триггера (дальше аргументы) · точно — сообщение равно триггеру · "
-         "в тексте — триггер встречается в сообщении</i>")
+         "<i>с аргументами — после команды можно писать текст ({args}) · точно — сообщение должно быть только командой</i>")
     return t, kb(grid([B(text=f"Режим: {custom.MODES[r['mode']]} ↻", callback_data=f"st:cmdm:{rid}"),
                        B(text="🗑 Удалить", callback_data=f"st:cmdd:{rid}"),
                        B(text="⬅️ Назад", callback_data="st:menu:cmds")]))
@@ -214,11 +216,6 @@ async def on_cb(call, parts, bot):
         dflt = "1" if key in ("auto_polls", "auto_approve", "auto_pin") else "0"
         await db.set_setting(chat, key, "0" if await S(chat, key, dflt) == "1" else "1")
         await _show(call, await (polls_screen if key in ("auto_polls", "queue", "auto_pin") else eco_screen)(chat))
-    elif a == "kind":
-        order = list(KINDS)
-        cur = await S(chat, "game_kind", "simple")
-        await db.set_setting(chat, "game_kind", order[(order.index(cur) + 1) % len(order)])
-        await _show(call, await cal_screen(chat))
     elif a == "col":
         names = list(PALETTE)
         cur = await S(chat, f"col_{parts[2]}", "Стандарт")
@@ -237,19 +234,22 @@ async def on_cb(call, parts, bot):
         await _show(call, await cmds_screen(chat))
     elif a == "tpls":
         await _show(call, await tpls_screen(chat))
+    elif a == "prize":
+        await _show(call, await tpl_screen(chat, (await prize_template(chat))["id"]))
     elif a == "tpl":
-        await _show(call, await tpl_screen(chat, parts[2]))
+        await _show(call, await tpl_screen(chat, int(parts[2])))
     elif a in ("ta", "tm", "tq"):
+        tid = int(parts[2])
         col = {"ta": "anon", "tm": "multi", "tq": "quiz"}[a]
-        await db.x(f"UPDATE poll_tpl SET {col}=1-{col} WHERE chat_id=? AND name=?", (chat, parts[2]))
+        await db.x(f"UPDATE poll_tpl SET {col}=1-{col} WHERE chat_id=? AND id=?", (chat, tid))
         if a == "tq":
-            r = await db.one("SELECT quiz FROM poll_tpl WHERE chat_id=? AND name=?", (chat, parts[2]))
+            r = await db.one("SELECT quiz FROM poll_tpl WHERE chat_id=? AND id=?", (chat, tid))
             if r and r["quiz"]:
-                PENDING[(chat, uid)] = ("tplc", parts[2], time.time())
+                PENDING[(chat, uid)] = ("tplc", tid, time.time())
                 await call.message.answer("🎯 Викторина: отправьте номер правильного варианта (1, 2, ...).")
-        await _show(call, await tpl_screen(chat, parts[2]))
+        await _show(call, await tpl_screen(chat, tid))
     elif a == "tdel":
-        await db.x("DELETE FROM poll_tpl WHERE chat_id=? AND name=?", (chat, parts[2]))
+        await db.x("DELETE FROM poll_tpl WHERE chat_id=? AND id=? AND name<>?", (chat, int(parts[2]), PRIZE))
         await _show(call, await tpls_screen(chat))
     elif a == "timers":
         await _show(call, await timers_screen(chat))
@@ -265,7 +265,7 @@ async def on_cb(call, parts, bot):
         await _show(call, await timers_screen(chat))
     elif a == "ask":
         action = parts[2]
-        arg = parts[3] if len(parts) > 3 else None
+        arg = int(parts[3]) if len(parts) > 3 else None
         hints = {k: v[1] for k, v in SIMPLE.items()}
         hints.update({
             "poll_channel": "Перешлите сообщение из канала, либо отправьте его ID (-100…) или @username. Бот должен быть админом канала.",
@@ -277,7 +277,7 @@ async def on_cb(call, parts, bot):
             "text_greet": "Отправьте текст приветствия ({name} — имя участника).",
             "text_bye": "Отправьте текст прощания ({name} — имя участника).",
             "text_rules": "Отправьте текст правил.",
-            "cmd_new": "Отправьте триггер — слово или фразу, на которую бот будет отвечать (например: гайд или кто тут)."})
+            "cmd_new": "Отправьте название команды — слово или фразу без префикса (например: гайд или кто тут). Вызывать её будут как .гайд"})
         PENDING[(chat, uid)] = (action, arg, time.time())
         await call.message.answer(f"✍️ {hints.get(action, 'Отправьте значение')}\n<i>Для отмены напишите: отмена</i>")
     await call.answer()
@@ -350,29 +350,33 @@ async def handle_pending(m):
             await m.reply(f"✅ Канал привязан: {cid}")
     elif action == "tpl_new":
         name = text[:20]
-        if not name or await db.one("SELECT 1 FROM poll_tpl WHERE chat_id=? AND name=?", (chat, name)):
+        if not name or name.lower() == PRIZE or await db.one("SELECT 1 FROM poll_tpl WHERE chat_id=? AND name=?", (chat, name)):
             await m.reply("Пустое имя или такой шаблон уже есть.")
         else:
             await db.x("INSERT INTO poll_tpl(chat_id,name,question,options) VALUES(?,?,?,?)",
-                       (chat, name, "{time} Starlight Team vs Midnight Team", json.dumps(["✅ Буду", "❌ Не буду"], ensure_ascii=False)))
-            t, k = await tpl_screen(chat, name)
+                       (chat, name, "{time} Голодные игры", json.dumps(["✅ Буду", "❌ Не буду"], ensure_ascii=False)))
+            t, k = await tpl_screen(chat, (await db.one("SELECT id FROM poll_tpl WHERE chat_id=? AND name=?", (chat, name)))["id"])
             await m.answer(t, reply_markup=k)
     elif action == "tplname":
-        await db.x("UPDATE poll_tpl SET name=? WHERE chat_id=? AND name=?", (text[:20], chat, arg))
-        await m.reply("✅ Переименовано.")
+        name = text[:20]
+        if name.lower() == PRIZE or await db.one("SELECT 1 FROM poll_tpl WHERE chat_id=? AND name=?", (chat, name)):
+            await m.reply("Такое имя уже занято.")
+        else:
+            await db.x("UPDATE poll_tpl SET name=? WHERE chat_id=? AND id=? AND name<>?", (name, chat, arg, PRIZE))
+            await m.reply("✅ Переименовано.")
     elif action == "tplq":
-        await db.x("UPDATE poll_tpl SET question=? WHERE chat_id=? AND name=?", (text[:300], chat, arg))
+        await db.x("UPDATE poll_tpl SET question=? WHERE chat_id=? AND id=?", (text[:300], chat, arg))
         await m.reply("✅ Вопрос сохранён.")
     elif action == "tplo":
         opts = [o.strip()[:100] for o in text.splitlines() if o.strip()][:10]
         if len(opts) < 2:
             await m.reply("Нужно минимум 2 варианта.")
         else:
-            await db.x("UPDATE poll_tpl SET options=? WHERE chat_id=? AND name=?", (json.dumps(opts, ensure_ascii=False), chat, arg))
+            await db.x("UPDATE poll_tpl SET options=? WHERE chat_id=? AND id=?", (json.dumps(opts, ensure_ascii=False), chat, arg))
             await m.reply("✅ Варианты сохранены.")
     elif action == "tplc":
         n = parse_num(text)
-        await db.x("UPDATE poll_tpl SET correct=? WHERE chat_id=? AND name=?", (max(int(n or 1) - 1, 0), chat, arg))
+        await db.x("UPDATE poll_tpl SET correct=? WHERE chat_id=? AND id=?", (max(int(n or 1) - 1, 0), chat, arg))
         await m.reply("✅ Правильный вариант сохранён.")
     elif action == "timer_add":
         n = parse_num(text)

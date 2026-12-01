@@ -1,14 +1,12 @@
 """ЧС команд.
 
 • `.чс` (ответом / @ником / ID) — человек попадает в чёрный список команды этого чата: бот сохраняет данные
-  (id, имя, ник, причина, кто добавил, дата), банит его в чате (вход закрыт навсегда) и пишет ему в личку,
-  что он в ЧС команды.
-• `.массчс` — то же сразу в обе команды.
-• `-чс` — убрать из ЧС этой команды (и разбанить).
+  (id, имя, ник, причина, кто добавил, дата) и пишет ему в личку, что он в ЧС команды. Никого не банит и не исключает:
+  бот только автоматически отклоняет его заявки на вступление в чат этой команды.
+• `.массчс` — то же сразу в обе команды. `-чс` — убрать из ЧС.
 • Если ЧС получила его ОСНОВНАЯ команда и он состоит в другой, то через 7 дней другая команда автоматически
   становится основной (баллы и место в списке в канале переезжают вместе с ней).
 • Если после ЧС человек не состоит ни в одной команде — бот предлагает вступить в команду, где у него нет ЧС.
-• Заявки на вступление и повторный вход людей из ЧС бот отклоняет сам.
 """
 import asyncio
 import logging
@@ -66,8 +64,8 @@ async def _dm(bot, uid, text):
 def notice(keys):
     if len(keys) > 1:
         names = " и ".join(_title(k) for k in keys)
-        return f"🚫 Вы находитесь в чёрном списке команд {names}. Вход в их чаты для вас закрыт навсегда."
-    return f"🚫 Вы находитесь в чёрном списке команды {_title(keys[0])}. Вход в этот чат для вас закрыт навсегда."
+        return f"🚫 Вы находитесь в чёрном списке команд {names}. Заявки на вступление в их чаты будут отклоняться."
+    return f"🚫 Вы находитесь в чёрном списке команды {_title(keys[0])}. Заявки на вступление в этот чат будут отклоняться."
 
 
 async def _offer(bot, uid):
@@ -91,8 +89,7 @@ def _offer_text(key, link):
 
 
 async def blacklist_user(bot, uid, keys, by_id, reason):
-    """Кладёт человека в ЧС команд keys. Возвращает строки отчёта для чата."""
-    from lists import remove_from_lists
+    """Кладёт человека в ЧС команд keys (без бана). Возвращает строки отчёта для чата."""
     from economy import schedule_refresh
 
     u = await db.one("SELECT name, username FROM users WHERE user_id=?", (uid,))
@@ -112,18 +109,12 @@ async def blacklist_user(bot, uid, keys, by_id, reason):
             "name=COALESCE(NULLIF(excluded.name,''), blacklist.name), "
             "username=COALESCE(excluded.username, blacklist.username)",
             (key, uid, name, uname, reason or "", by_id, time.time(), 1 if home == key else 0))
-        try:
-            await bot.ban_chat_member(chat, uid)  # бан навсегда: по ссылке в чат уже не зайти
-            out.append(f"⛔ {_title(key)}: вход закрыт навсегда" + (" (уже был в ЧС — данные обновлены)" if had else ""))
-        except Exception as e:
-            out.append(f"❗ {_title(key)}: не удалось забанить ({esc(e)}), но в ЧС записан — при заявке/входе бот отклонит")
-        await db.remove_member(chat, uid)
-        if home == key:
-            await db.x("UPDATE bank SET absent=1 WHERE user_id=? AND home=?", (uid, key))
-        try:
-            await remove_from_lists(bot, chat, uid)
+        out.append(f"🚫 {_title(key)}: заявки будут отклоняться" + (" (уже был в ЧС — данные обновлены)" if had else ""))
+        await db.x("DELETE FROM join_queue WHERE chat_id=? AND user_id=?", (chat, uid))
+        try:  # если заявка уже висит — отклоняем сразу
+            await bot.decline_chat_join_request(chat, uid)
         except Exception:
-            log.exception("remove_from_lists failed")
+            pass
 
     all_bl = await blacklisted_keys(uid)
     text = notice(all_bl)
@@ -242,16 +233,16 @@ async def c_unbl(m, args, bot):
     if not await is_blacklisted(key, uid):
         return await m.reply("Этого человека нет в ЧС этой команды.")
     await db.x("DELETE FROM blacklist WHERE team=? AND user_id=?", (key, uid))
-    try:
+    try:  # снимает бан, оставшийся от прежних версий бота (если бана нет — ничего не делает)
         await bot.unban_chat_member(m.chat.id, uid, only_if_banned=True)
     except Exception as e:
-        return await m.reply(f"✅ Убран из ЧС, но разбанить не вышло: {esc(e)}")
-    await m.reply(f"✅ {await user_link(uid)} убран из ЧС команды {_title(key)} и разбанен.")
+        log.info("unban failed: %s", e)
+    await m.reply(f"✅ {await user_link(uid)} убран из ЧС команды {_title(key)}.")
 
 
 # ---------- хуки ----------
 async def block_join(bot, key, uid, dm):
-    """Заявка на вступление от человека из ЧС: отклоняем, пишем в личку. True — заявка обработана."""
+    """Заявка на вступление от человека из ЧС: сразу отклоняем и пишем в личку. True — заявка обработана."""
     if not await is_blacklisted(key, uid):
         return False
     try:
@@ -263,19 +254,6 @@ async def block_join(bot, key, uid, dm):
     if off:
         text += "\n\n" + _offer_text(*off)
     await _dm(bot, dm, text)
-    return True
-
-
-async def reban(bot, key, uid):
-    """Человек из ЧС всё-таки оказался в чате (разбанили вручную / добавили админом) — выгоняем снова."""
-    if not await is_blacklisted(key, uid):
-        return False
-    try:
-        await bot.ban_chat_member(config.TEAMS[key]["chat_id"], uid)
-    except Exception as e:
-        log.warning("reban failed %s: %s", uid, e)
-        return False
-    await _dm(bot, uid, notice(await blacklisted_keys(uid)))
     return True
 
 

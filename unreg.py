@@ -1,14 +1,17 @@
 """Тихая команда «анрег» (только для создателя): пока режим включён, любые упоминания создателя
 (@ник, тег ссылкой, ответ на его сообщение) от любого человека или бота бот сразу удаляет.
-Команда ничего никуда не пишет: сообщение с «анрег» просто удаляется. Повторное «анрег» выключает режим."""
+Команда ничего никуда не пишет: сообщение с «анрег» просто удаляется. Повторное «анрег» выключает режим.
+Как и все команды, работает только с префиксом: «.анрег», «!анрег», «/анрег», «,анрег»."""
 import logging
 import re
+import time
 
 from aiogram import BaseMiddleware
 from aiogram.types import Message
 
 import config
 import db
+from core import PREFIXES
 
 log = logging.getLogger("unreg")
 _ON = None  # кэш режима
@@ -27,13 +30,17 @@ async def set_on(v):
     await db.set_meta("unreg", "1" if v else "0")
 
 
+_names = [0.0, set()]  # [когда собрали, ники]
+
+
 async def _owner_names():
-    names = set(config.OWNER_USERNAMES)
-    for uid in config.OWNER_IDS:
-        r = await db.one("SELECT username FROM users WHERE user_id=?", (uid,))
-        if r and r["username"]:
-            names.add(r["username"].lower())
-    return names
+    if time.time() - _names[0] > 300:  # ники владельцев почти не меняются — спрашиваем базу раз в 5 минут
+        names = set(config.OWNER_USERNAMES)
+        for r in await db.q("SELECT username FROM users WHERE user_id = ANY(?::bigint[])", (list(config.OWNER_IDS),)):
+            if r["username"]:
+                names.add(r["username"].lower())
+        _names[:] = [time.time(), names]
+    return _names[1]
 
 
 def _entities(m):
@@ -64,10 +71,11 @@ async def mentions_owner(m: Message):
 
 
 def _is_unreg_cmd(text):
+    """(слово, аргументы), если сообщение начинается с префикса команды; иначе ("", [])."""
     t = (text or "").strip().lower()
-    if t and t[0] in ".!/,":
-        t = t[1:]
-    parts = t.split()
+    if not t or t[0] not in PREFIXES:
+        return "", []
+    parts = t[1:].split()
     return parts[0] if parts else "", parts[1:]
 
 
@@ -76,7 +84,7 @@ class UnregMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event: Message, data):
         try:
-            if event.from_user and event.from_user.id in config.UNREG_IDS and event.chat.type != "channel":
+            if event.from_user and event.from_user.id in config.UNREG_IDS:
                 word, rest = _is_unreg_cmd(event.text)
                 if word == "анрег" and not event.edit_date and (not rest or (len(rest) == 1 and rest[0] in ("вкл", "выкл", "on", "off"))):
                     if rest and rest[0] in ("выкл", "off"):

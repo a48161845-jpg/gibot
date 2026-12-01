@@ -1,24 +1,28 @@
+"""Списки записи на игры: обычные ({user}/{cap}) и тематические (места по никам персонажей). Тип бот определяет сам."""
 import asyncio
 import html
 import json
+import logging
 import re
 import time
 import unicodedata
 from datetime import datetime
 
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 
 import config
 import db
-from core import cb, cmd, esc, has_perm, mention, resolve_target, user_link
-from economy import get_balance
+from core import cb, cmd, esc, has_perm, mention
+from games import FMT, now, upcoming
 
+log = logging.getLogger("lists")
 PH = "———"
 CAPMARK = "⁣"  # невидимая метка: эта строка — место капитана
 KEYCAP = re.compile(r"((?:[0-9]️?⃣)+)")
 TAG = re.compile(r"<[^>]+>")
 PLACE = re.compile(r"@[A-Za-z0-9_]{2,}|[—–\-]{2,}|—")
+_DASHES = re.compile(r"[—–]|-{2,}")
 _locks = {}
 
 
@@ -64,8 +68,8 @@ def normalize(tpl):
 
 # ---------- тематические списки ----------
 # Места — ники из шаблона: «St | Мэйвис», «Mn | Jacob Portman», строка кэпа «CAP : @ник» (кэп — такое же место, без 👑).
-# Ищутся по приставкам (THEME_PREFIXES), по значению после «CAP :» или по пометке @ перед ником (только при создании
-# командой +темсписок). Шаблон копируется как есть, с форматированием. При наборе бот ничего не разбирает: по 👍 берёт
+# Ищутся по приставкам (THEME_PREFIXES), по значению после «CAP :», по пометке @ перед ником или по [скобкам].
+# Шаблон копируется как есть, с форматированием. При наборе бот ничего не разбирает: по 👍 берёт
 # имя/юзернейм нажавшего и ставит его на место, чей ник в них содержится, ссылкой на профиль.
 THEME_PREFIXES = ("St", "Mn")
 _AT_RE = re.compile(r"@(?P<name>\w[\w .'’\-|]*)")
@@ -233,26 +237,10 @@ def link_label(p):
 _MARK = re.compile(r"⟦(\d+)⟧")
 
 
-def _upgrade(tpl):
-    """Списки, созданные прошлыми версиями (места без номеров, кэп отдельной строкой), приводим к новому виду."""
-    if "⟦" in tpl:
-        return tpl
-    out, n = [], 0
-    for line in tpl.split("\n"):
-        if CAPMARK in line:
-            line = line.replace(PH, "").replace(CAPMARK, "")
-        else:
-            while PH in line:
-                line = line.replace(PH, f"⟦{n}⟧", 1)
-                n += 1
-        out.append(line)
-    return "\n".join(out)
-
-
-def render_themed(tpl, slots, state, mode=None):
+def render_themed(tpl, slots, state):
     by_slot = {p.get("slot"): p for p in state.get("players", [])}
     out = []
-    for line in _upgrade(tpl).split("\n"):
+    for line in tpl.split("\n"):
         ids = [int(i) for i in _MARK.findall(line)]
         if ids:
             if any(by_slot.get(i) for i in ids):
@@ -279,7 +267,8 @@ def has_cap(tpl):
 def label(u, mode):
     if mode == "username" and u.get("username") and u["id"] not in config.OWNER_IDS:
         return "@" + u["username"]
-    return mention(u["id"], u["name"])
+    name = u["name"] if len(u["name"]) <= 40 else u["name"][:39] + "…"
+    return mention(u["id"], name)
 
 
 def render(tpl, state, mode):
@@ -301,15 +290,10 @@ def render(tpl, state, mode):
     return "\n".join(out)
 
 
-async def sorted_state(chat_id, state):
-    return {"captain": state.get("captain"), "players": list(state["players"])}
-
-
-async def full_text(chat_id, row, state):
-    st = await sorted_state(chat_id, state)
+def full_text(row, state):
     if row["kind"] == "themed":
-        return render_themed(row["template"], json.loads(row["slots"] or "[]"), st, row["mode"])
-    return render(row["template"], st, row["mode"])
+        return render_themed(row["template"], json.loads(row["slots"] or "[]"), state)
+    return render(row["template"], state, row["mode"])
 
 
 def is_full(row, state):
@@ -341,6 +325,31 @@ def empty_state():
     return json.dumps({"captain": None, "players": []})
 
 
+# ---------- определение типа шаблона ----------
+def detect(body):
+    """Сам понимает, какой это список: -> ("normal", шаблон, None) | ("themed", шаблон, места) | None.
+
+    1) есть {user}/{cap} — обычный; 2) пустые места «———» в нумерованных строках — обычный;
+    3) ники «St | Имя» / «Mn | Имя» или [St | Имя] — тематический; 4) нумерованные строки / «———» рядом с текстом — обычный;
+    5) @Имя, [Имя], «CAP : Имя» — тематический; 6) остались только строки-прочерки или строка капитана — обычный."""
+    normal = normalize(body)
+    ok = count_slots(normal) > 0 or has_cap(normal)
+    result = ("normal", normal, None)
+    if "{user}" in body or "{cap}" in body:
+        return result if ok else None
+    vis = [_visible(line)[0] for line in body.split("\n")]
+    numbered = [v for v in vis if KEYCAP.search(v)]
+    if ok and any(_DASHES.search(v[KEYCAP.search(v).end():]) for v in numbered):
+        return result
+    strong = any(_AUTO_RE.search(v) or any("|" in b.group("inner") for b in _BRACKET_RE.finditer(v)) for v in vis)
+    if not strong and ok and (numbered or any(_DASHES.search(v) and _norm(v) for v in vis)):
+        return result
+    tpl, slots = parse_themed(body)
+    if slots:
+        return "themed", tpl, slots
+    return result if ok else None
+
+
 def _has_prefix(name, prefix):
     a = re.sub(r"\s+", "", name or "").lower()
     b = re.sub(r"\s+", "", prefix or "").lower()
@@ -353,12 +362,18 @@ def _photo_id(msg):
     return None
 
 
+HOWTO = ("Формат: <code>+список 1</code> и шаблон с новой строки (или ответом на сообщение с шаблоном). "
+         "Можно с картинкой — бот её запомнит.\n"
+         "Бот сам поймёт тип:\n• обычный — места <code>{user}</code> и <code>{cap}</code>\n"
+         "• тематический — ники <code>St | Мэйвис</code> / <code>Mn | Jacob Portman</code>, "
+         "<code>@Имя</code> или <code>CAP : ник</code>")
+
+
 @cmd("+список", perm="lists")
 async def c_create(m, args, bot):
-    mt = re.match(r"\s*(\d+)", args or "")
+    mt = re.match(r"\s*(\d{1,4})(?!\d)", args or "")
     if not mt:
-        return await m.reply("Формат: <code>+список 1</code> и шаблон с новой строки (или ответом на сообщение с шаблоном). "
-                             "Можно с картинкой — бот её запомнит.")
+        return await m.reply(HOWTO)
     num = int(mt.group(1))
     full = m.html_text or ""
     body = full.split("\n", 1)[1] if "\n" in full else ""
@@ -366,70 +381,32 @@ async def c_create(m, args, bot):
         body = m.reply_to_message.html_text or ""
     if not body.strip():
         return await m.reply("Нет шаблона: напишите его со следующей строки или ответьте на сообщение с ним.")
-    tpl = normalize(body)
-    slots = count_slots(tpl)
-    if slots == 0:
-        return await m.reply("Не нашёл мест в шаблоне. Используйте {user} для игроков и {cap} для капитана.")
+    found = detect(body)
+    if not found:
+        return await m.reply("Не нашёл мест в шаблоне.\n\n" + HOWTO)
+    kind, tpl, slots = found
     photo = _photo_id(m) or _photo_id(m.reply_to_message)
     await db.x(
-        "INSERT INTO lists(chat_id,num,template,state,msg_id,mode,photo) VALUES(?,?,?,?,NULL,'name',?) "
+        "INSERT INTO lists(chat_id,num,template,state,msg_id,mode,photo,kind,slots) VALUES(?,?,?,?,NULL,'name',?,?,?) "
         "ON CONFLICT(chat_id,num) DO UPDATE SET template=excluded.template,state=excluded.state,msg_id=NULL,"
-        "photo=COALESCE(excluded.photo, lists.photo), kind='normal', slots=NULL",
-        (m.chat.id, num, tpl, empty_state(), photo))
+        "photo=COALESCE(excluded.photo, lists.photo), kind=excluded.kind, slots=excluded.slots",
+        (m.chat.id, num, tpl, empty_state(), photo, kind,
+         json.dumps(slots, ensure_ascii=False) if slots else None))
     row = await db.one("SELECT photo FROM lists WHERE chat_id=? AND num=?", (m.chat.id, num))
-    await m.reply(f"✅ Список №{num} создан (мест: {slots}, кэп: {'да' if has_cap(tpl) else 'нет'}"
-                  f"{', 🖼 картинка сохранена' if row and row['photo'] else ''}).\nВызвать: <code>.список {num}</code>")
-
-
-@cmd("+темсписок", "+тем", "+тематический", perm="lists")
-async def c_create_themed(m, args, bot):
-    mt = re.match(r"\s*(\d+)", args or "")
-    if not mt:
-        return await m.reply("Формат: <code>+темсписок 1</code> и шаблон с новой строки (или ответом на сообщение с шаблоном). "
-                             "Места — ники персонажей: <code>St | Мэйвис</code> / <code>Mn | Jacob Portman</code> "
-                             "или любые, помеченные собакой: <code>@Мэйвис</code>. Кэп: строка <code>CAP : @ник</code> — это такое же место.")
-    num = int(mt.group(1))
-    full = m.html_text or ""
-    body = full.split("\n", 1)[1] if "\n" in full else ""
-    if not body.strip() and m.reply_to_message:
-        body = m.reply_to_message.html_text or ""
-    if not body.strip():
-        return await m.reply("Нет шаблона: напишите его со следующей строки или ответьте на сообщение с ним.")
-    tpl, slots = parse_themed(body)
-    if not slots:
-        return await m.reply("Не нашёл ников-мест. Пишите их как <code>St | Имя</code> / <code>Mn | Имя</code> "
-                             "или пометьте собакой: <code>@Имя персонажа</code> (собака нужна только здесь, в шаблоне).")
-    photo = _photo_id(m) or _photo_id(m.reply_to_message)
-    await db.x(
-        "INSERT INTO lists(chat_id,num,template,state,msg_id,mode,photo,kind,slots) VALUES(?,?,?,?,NULL,'name',?,'themed',?) "
-        "ON CONFLICT(chat_id,num) DO UPDATE SET template=excluded.template,state=excluded.state,msg_id=NULL,"
-        "photo=COALESCE(excluded.photo, lists.photo), kind='themed', slots=excluded.slots",
-        (m.chat.id, num, tpl, empty_state(), photo, json.dumps(slots, ensure_ascii=False)))
-    names = ", ".join(esc(s["label"]) for s in slots)
-    await m.reply(f"✅ Тематический список №{num} создан (мест: {len(slots)}).\n"
-                  f"Ники-места: {names}\nВызвать: <code>.список {num}</code>. "
-                  "При наборе бот сам ставит нажавшего 👍 на место, чей ник есть в его имени.")
-
-
-@cmd(".темтест", perm="lists")
-async def c_theme_test(m, args, bot):
-    """.темтест 1 St | Мэйвис — на какое место встанет человек с таким именем."""
-    mt = re.match(r"\s*(\d+)\s+(.+)", args or "", re.S)
-    if not mt:
-        return await m.reply("Формат: <code>.темтест 1 St | Мэйвис</code>")
-    row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (m.chat.id, int(mt.group(1))))
-    if not row or row["kind"] != "themed":
-        return await m.reply("Такого тематического списка нет.")
-    sl = json.loads(row["slots"] or "[]")
-    i = find_slot(sl, set(), mt.group(2), "")
-    await m.reply(f"✅ Встанет на место: {esc(sl[i]['label'])}" if i is not None else "❌ Ни одно место не подошло.")
+    pic = ", 🖼 картинка сохранена" if row and row["photo"] else ""
+    if kind == "themed":
+        names = ", ".join(esc(s["label"]) for s in slots)
+        text = f"✅ Тематический список №{num} добавлен (мест: {len(slots)}{pic}).\nНики-места: {names}"
+    else:
+        text = f"✅ Список №{num} добавлен (мест: {count_slots(tpl)}, кэп: {'да' if has_cap(tpl) else 'нет'}{pic})."
+    await m.reply(text[:3900] + f"\nВызвать: <code>.список {num}</code>")
 
 
 @cmd(".список", perm="lists")
 async def c_call(m, args, bot):
-    mt = re.match(r"\s*(\d+)", args or "")
+    mt = re.match(r"\s*(\d{1,4})(?!\d)", args or "")
     if not mt:
-        return await m.reply("Формат: <code>.список 1</code>")
+        return await c_all(m, "", bot)
     num = int(mt.group(1))
     row = await db.one("SELECT mode FROM lists WHERE chat_id=? AND num=?", (m.chat.id, num))
     if not row:
@@ -440,79 +417,184 @@ async def c_call(m, args, bot):
 
 @cmd("-список", perm="lists")
 async def c_delete(m, args, bot):
-    mt = re.match(r"\s*(\d+)", args or "")
+    mt = re.match(r"\s*(\d{1,4})(?!\d)", args or "")
     if not mt:
         return await m.reply("Формат: <code>-список 1</code>")
-    await db.x("DELETE FROM lists WHERE chat_id=? AND num=?", (m.chat.id, int(mt.group(1))))
+    if not await db.x("DELETE FROM lists WHERE chat_id=? AND num=?", (m.chat.id, int(mt.group(1)))):
+        return await m.reply("Такого списка нет.")
     await m.reply("🗑 Список удалён.")
 
 
-@cmd(".лсписок", ".списки", perm="lists")
+# ---------- предпросмотр списков ----------
+MENU_TEXT = "📋 <b>Списки чата</b>\nНажмите номер — покажу этот список. 🖼 — с картинкой, 🎭 — тематический."
+_PROFILE_LINK = re.compile(r'<a href="(?:tg://user\?id=\d+|https://t\.me/\w+)">(.*?)</a>', re.S)
+
+
+async def _menu_kb(chat, current=None):
+    rows = await db.q("SELECT num, kind, photo IS NOT NULL AS pic FROM lists WHERE chat_id=? ORDER BY num", (chat,))
+    if not rows:
+        return None
+    btns = []
+    for r in rows[:90]:  # лимит Telegram на число кнопок
+        mark = ("🖼" if r["pic"] else "") + ("🎭" if r["kind"] == "themed" else "")
+        text = f"{r['num']}{mark}"
+        btns.append(InlineKeyboardButton(text=f"· {text} ·" if r["num"] == current else text,
+                                         callback_data=f"ls:pv:{r['num']}"))
+    kb = [btns[i:i + 5] for i in range(0, len(btns), 5)]
+    if current is not None:
+        kb.append([InlineKeyboardButton(text="⬅️ К перечню", callback_data="ls:menu:0")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+@cmd(".списки", ".лсписок", perm="lists")
 async def c_all(m, args, bot):
-    rows = await db.q("SELECT num, photo, kind FROM lists WHERE chat_id=? ORDER BY num", (m.chat.id,))
-    await m.reply("📋 Номера списков: " + (", ".join(f"{r['num']}{'🖼' if r['photo'] else ''}{'🎭' if r['kind'] == 'themed' else ''}" for r in rows) if rows else "пока нет"))
+    kb = await _menu_kb(m.chat.id)
+    if not kb:
+        return await m.reply("Списков пока нет. Добавить: <code>+список 1</code> и шаблон.")
+    await m.reply(MENU_TEXT, reply_markup=kb)
 
 
-async def _push(bot, chat, row, state):
-    """Обновляет сообщение со списком (подпись или текст), кнопки пропадают у заполненного."""
-    text = await full_text(chat, row, state)
-    kb = None if is_full(row, state) else list_kb(row["num"], row["kind"] == "themed")
-    order = ("caption", "text") if row["photo"] else ("text", "caption")
-    for kind in order:
-        try:
-            if kind == "caption":
-                await bot.edit_message_caption(chat_id=chat, message_id=row["msg_id"], caption=text, reply_markup=kb)
+def _caption_len(text):
+    return len(html.unescape(plain(text)).encode("utf-16-le")) // 2
+
+
+async def _replace(call, text, kb, photo=None):
+    """Заменяет сообщение предпросмотра. Текст ↔ картинка в Telegram правкой не меняются — тогда отправляем заново."""
+    msg = call.message
+    try:
+        if photo and msg.photo:
+            await msg.edit_media(InputMediaPhoto(media=photo, caption=text, parse_mode="HTML"), reply_markup=kb)
+        elif not photo and not msg.photo:
+            await msg.edit_text(text, reply_markup=kb)
+        else:
+            if photo:
+                await msg.answer_photo(photo, caption=text, reply_markup=kb)
             else:
-                await bot.edit_message_text(text, chat_id=chat, message_id=row["msg_id"], reply_markup=kb)
-            return
-        except TelegramBadRequest as e:
-            if "not modified" in str(e):
-                return
+                await msg.answer(text, reply_markup=kb)
+            try:
+                await msg.delete()
+            except TelegramBadRequest:
+                pass
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            raise
 
 
-async def refresh_lists(bot, chat):
-    """Перерисовывает запущенные списки чата."""
-    for row in await db.q("SELECT * FROM lists WHERE chat_id=? AND msg_id IS NOT NULL", (chat,)):
-        await _push(bot, chat, row, json.loads(row["state"]))
+async def _preview(call, action, num):
+    chat = call.message.chat.id
+    if not await has_perm(chat, call.from_user.id, "lists"):
+        return await call.answer("Нет прав", show_alert=True)
+    row = None
+    if action == "pv":
+        row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, num))
+        if not row:
+            await call.answer("Этого списка уже нет", show_alert=True)
+    if not row:
+        kb = await _menu_kb(chat)
+        await _replace(call, MENU_TEXT if kb else "Списков пока нет.", kb)
+        if action == "menu":
+            await call.answer()
+        return
+    await call.answer()
+    # имена без ссылок: предпросмотр никого не тегает
+    text = _PROFILE_LINK.sub(r"\1", full_text(row, json.loads(row["state"])))
+    photo = row["photo"]
+    if photo and _caption_len(text) > CAPTION_MAX:
+        photo = None
+    await _replace(call, text, await _menu_kb(chat, num), photo)
+
+
+# ---------- перерисовка запущенных списков ----------
+_pending = {}  # (chat, msg_id) -> последнее состояние сообщения, которое осталось отправить
+_drawers = {}
+
+
+def redraw(bot, row, state):
+    """Обновляет сообщение со списком в фоне. Пока идёт одна правка, остальные нажатия склеиваются в следующую —
+    кнопки отвечают сразу, а бот не упирается в лимиты Telegram."""
+    key = (row["chat_id"], row["msg_id"])
+    kb = None if is_full(row, state) else list_kb(row["num"], row["kind"] == "themed")
+    _pending[key] = (full_text(row, state), kb, bool(row["photo"]))
+    if key not in _drawers:
+        _drawers[key] = asyncio.create_task(_draw(bot, key))
+
+
+async def _draw(bot, key):
+    chat, msg_id = key
+    try:
+        while key in _pending:
+            item = _pending.pop(key)
+            text, kb, has_photo = item
+            try:
+                order = ("caption", "text") if has_photo else ("text", "caption")
+                for kind in order:  # длинный список с картинкой уходит двумя сообщениями — тогда правим текст
+                    try:
+                        if kind == "caption":
+                            await bot.edit_message_caption(chat_id=chat, message_id=msg_id, caption=text, reply_markup=kb)
+                        else:
+                            await bot.edit_message_text(text, chat_id=chat, message_id=msg_id, reply_markup=kb)
+                        break
+                    except TelegramBadRequest as e:
+                        if "not modified" in str(e):
+                            break
+                        if kind == order[-1]:
+                            raise
+            except TelegramRetryAfter as e:
+                _pending.setdefault(key, item)  # если за время паузы появилось новое состояние — отправим его
+                await asyncio.sleep(e.retry_after + 1)
+            except Exception:
+                log.exception("не удалось обновить список %s", key)
+    finally:
+        _drawers.pop(key, None)
+
+
+def _lock(chat, num):
+    return _locks.setdefault((chat, num), asyncio.Lock())
+
+
+async def _save_state(chat, num, st):
+    await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, num))
+
+
+async def _drop_players(bot, chat, keep, themed=True):
+    """Убирает из запущенных списков всех, для кого keep(человек) == False. Возвращает, сколько убрано."""
+    removed = 0
+    for r in await db.q("SELECT num FROM lists WHERE chat_id=? AND msg_id IS NOT NULL", (chat,)):
+        async with _lock(chat, r["num"]):
+            row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, r["num"]))
+            if not row or not row["msg_id"] or (not themed and row["kind"] == "themed"):
+                continue
+            st = json.loads(row["state"])
+            cap = st.get("captain")
+            players = [p for p in st["players"] if keep(p)]
+            new_cap = cap if cap and keep(cap) else None
+            n = len(st["players"]) - len(players) + (1 if cap and not new_cap else 0)
+            if not n:
+                continue
+            removed += n
+            st = {"captain": new_cap, "players": players}
+            await _save_state(chat, row["num"], st)
+            redraw(bot, row, st)
+    return removed
 
 
 async def remove_from_lists(bot, chat, uid):
     """Человек вышел из чата — убираем его из списков игр."""
-    for row in await db.q("SELECT * FROM lists WHERE chat_id=? AND msg_id IS NOT NULL", (chat,)):
-        st = json.loads(row["state"])
-        cap = st.get("captain")
-        pl = [p for p in st["players"] if p["id"] != uid]
-        if len(pl) == len(st["players"]) and not (cap and cap["id"] == uid):
-            continue
-        st = {"captain": None if cap and cap["id"] == uid else cap, "players": pl}
-        await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, row["num"]))
-        await _push(bot, chat, row, st)
+    await _drop_players(bot, chat, lambda p: p["id"] != uid)
     for r in await db.q("SELECT num, ids FROM done_lists WHERE chat_id=?", (chat,)):
-        ids = [i for i in json.loads(r["ids"]) if i != uid]
-        await db.x("UPDATE done_lists SET ids=? WHERE chat_id=? AND num=?", (json.dumps(ids), chat, r["num"]))
+        ids = json.loads(r["ids"])
+        if uid in ids:
+            ids = [i for i in ids if i != uid]
+            await db.x("UPDATE done_lists SET ids=? WHERE chat_id=? AND num=?", (json.dumps(ids), chat, r["num"]))
 
 
 async def enforce_prefix(bot, chat):
-    """Применяет приставку чата к уже запущенным спискам. Возвращает число убранных людей."""
+    """Применяет приставку чата к уже запущенным обычным спискам. Возвращает число убранных людей."""
     prefix = (await db.get_setting(chat, "prefix", "")).strip()
     if not prefix:
         return 0
-    removed = 0
-    for row in await db.q("SELECT * FROM lists WHERE chat_id=? AND msg_id IS NOT NULL", (chat,)):
-        if row["kind"] == "themed":
-            continue  # приставка тематических списков не касается
-        st = json.loads(row["state"])
-        cap = st.get("captain")
-        pl = [p for p in st["players"] if p["id"] in config.OWNER_IDS or _has_prefix(p["name"], prefix)]
-        new_cap = cap if cap and (cap["id"] in config.OWNER_IDS or _has_prefix(cap["name"], prefix)) else None
-        n = len(st["players"]) - len(pl) + (1 if cap and not new_cap else 0)
-        if not n:
-            continue
-        removed += n
-        st = {"captain": new_cap, "players": pl}
-        await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, row["num"]))
-        await _push(bot, chat, row, st)
-    return removed
+    return await _drop_players(bot, chat, lambda p: p["id"] in config.OWNER_IDS or _has_prefix(p["name"], prefix),
+                               themed=False)
 
 
 async def list_ids(chat_id):
@@ -538,11 +620,10 @@ async def in_other_team_list(chat_id, uid):
 
 async def finish_list(chat, num, st):
     """Список набран: запоминаем состав до конца игры и сбрасываем сам список (шаблон остаётся)."""
-    from games import FMT, now
     ids = [p["id"] for p in st["players"]] + ([st["captain"]["id"]] if st.get("captain") else [])
-    g = await db.one("SELECT dt FROM games WHERE chat_id=? AND dt>=? ORDER BY dt LIMIT 1", (chat, now().strftime(FMT)))
-    if g:
-        until = (datetime.strptime(g["dt"], FMT) - now()).total_seconds() + 90 * 60 + time.time()
+    games = await upcoming(chat)
+    if games:
+        until = (datetime.strptime(games[0]["dt"], FMT) - now()).total_seconds() + 90 * 60 + time.time()
     else:
         until = time.time() + 12 * 3600
     await db.x("INSERT INTO done_lists(chat_id,num,ids,until) VALUES(?,?,?,?) "
@@ -551,30 +632,15 @@ async def finish_list(chat, num, st):
     await db.x("UPDATE lists SET state=?, msg_id=NULL WHERE chat_id=? AND num=?", (empty_state(), chat, num))
 
 
-async def _edit(call, text, kb):
-    try:
-        if call.message.photo:
-            await call.message.edit_caption(caption=text, reply_markup=kb)
-        else:
-            await call.message.edit_text(text, reply_markup=kb)
-    except TelegramBadRequest as e:
-        if "not modified" not in str(e):
-            raise
-
-
 async def _post_list(bot, chat, num, row, state):
-    text = await full_text(chat, row, state)
+    text = full_text(row, state)
     themed = row["kind"] == "themed"
     kb = list_kb(num, themed)
     photo = row["photo"]
     if photo:
-        # подпись к фото ограничена 1024 символами — если список длинный, шлём фото отдельно
-        shown = html.unescape(plain(text))
-        if themed:  # тематический: длина известна точно (имена в подписи урезаются до 40 знаков), картинка идёт вместе со списком
-            fits = len(shown.encode("utf-16-le")) // 2 <= CAPTION_MAX
-        else:
-            fits = len(shown) + 20 * (count_slots(row["template"]) + 6) <= 1000
-        if fits:
+        # подпись к фото ограничена 1024 символами — если заполненный список может не влезть, шлём фото отдельно
+        reserve = 0 if themed else 40 * (count_slots(row["template"]) + 1)
+        if _caption_len(text) + reserve <= CAPTION_MAX:
             try:
                 return await bot.send_photo(chat, photo, caption=text, reply_markup=kb)
             except TelegramBadRequest as e:
@@ -584,12 +650,61 @@ async def _post_list(bot, chat, num, row, state):
     return await bot.send_message(chat, text, reply_markup=kb)
 
 
+def _join(row, st, action, u, prefix):
+    """Нажатие 👍 / 👎 / 👑. Возвращает (новое состояние, None) или (None, текст отказа)."""
+    players, cap = list(st["players"]), st.get("captain")
+    me = {"id": u.id, "name": u.full_name, "username": u.username}
+    in_pl = any(p["id"] == u.id for p in players)
+    is_c = bool(cap and cap["id"] == u.id)
+    themed = row["kind"] == "themed"
+
+    if action == "dis":
+        if not (in_pl or is_c):
+            return None, "Вас нет в списке"
+        return {"captain": None if is_c else cap, "players": [p for p in players if p["id"] != u.id]}, None
+    if action == "cap" and themed:
+        return None, "В этом списке нет места кэпа"
+    if prefix and u.id not in config.OWNER_IDS and not _has_prefix(u.full_name, prefix):
+        return None, f"Без приставки встать в список нельзя. Добавьте в имя: {prefix}"
+
+    if action == "cap":
+        if not has_cap(row["template"]):
+            return None, "В списке нет места кэпа"
+        if cap and cap["id"] != u.id:
+            return None, "Место кэпа занято"
+        if is_c:
+            return {"captain": None, "players": players}, None
+        return {"captain": me, "players": [p for p in players if p["id"] != u.id]}, None
+
+    if in_pl or is_c:
+        return None, "Вы уже в списке"
+    if themed:
+        slots = json.loads(row["slots"] or "[]")
+        taken = {p.get("slot") for p in players}
+        idx = find_slot(slots, taken, u.full_name, u.username or "")
+        if u.id in config.OWNER_IDS and (idx is None or idx in taken):
+            # у владельца ника в имени может не быть — ставим на первое свободное место
+            idx = next((i for i in range(len(slots)) if i not in taken), None)
+            if idx is None:
+                return None, "Мест нет"
+        if idx is None:
+            free = ", ".join(s["label"] for i, s in enumerate(slots) if i not in taken)
+            return None, f"В вашем имени «{(u.full_name or '')[:22]}» нет ника ни одного места. Свободные: {free}"
+        if idx in taken:
+            return None, "Это место уже занято"
+        me["slot"] = idx
+    elif len(players) >= count_slots(row["template"]):
+        return None, "Мест нет"
+    return {"captain": cap, "players": players + [me]}, None
+
+
 @cb("ls")
 async def on_cb(call, parts, bot):
     action, num = parts[1], int(parts[2])
+    if action in ("pv", "menu"):
+        return await _preview(call, action, num)
     chat, u = call.message.chat.id, call.from_user
-    lock = _locks.setdefault((chat, num), asyncio.Lock())
-    async with lock:
+    async with _lock(chat, num):
         row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, num))
         if not row:
             return await call.answer("Список удалён", show_alert=True)
@@ -597,90 +712,31 @@ async def on_cb(call, parts, bot):
         if action in ("mn", "mu", "go"):
             if not await has_perm(chat, u.id, "lists"):
                 return await call.answer("Нет прав", show_alert=True)
+            await call.answer()
             if action in ("mn", "mu"):
                 mode = "name" if action == "mn" else "username"
                 await db.x("UPDATE lists SET mode=? WHERE chat_id=? AND num=?", (mode, chat, num))
-                await _edit(call, f"Настройка списка №{num} (список очищен):", setup_kb(num, mode))
-                return await call.answer()
+                return await _replace(call, f"Настройка списка №{num} (список очищен):", setup_kb(num, mode))
             state = json.loads(empty_state())
             msg = await _post_list(bot, chat, num, row, state)
             await db.x("UPDATE lists SET state=?, msg_id=? WHERE chat_id=? AND num=?",
                        (json.dumps(state), msg.message_id, chat, num))
-            await _edit(call, f"✅ Список №{num} запущен.", None)
-            return await call.answer()
+            return await _replace(call, f"✅ Список №{num} запущен.", None)
 
         if not row["msg_id"] or row["msg_id"] != call.message.message_id:
             return await call.answer("Этот список неактивен", show_alert=True)
-        st = json.loads(row["state"])
-        slots = count_slots(row["template"])
-        players, cap = st["players"], st.get("captain")
-        me = {"id": u.id, "name": u.full_name, "username": u.username}
-        in_pl = any(p["id"] == u.id for p in players)
-        is_c = bool(cap and cap["id"] == u.id)
-
-        if action == "dis":
-            if not (in_pl or is_c):
-                return await call.answer("Вас нет в списке")
-            players = [p for p in players if p["id"] != u.id]
-            if is_c:
-                cap = None
-        else:
-            if action == "cap" and row["kind"] == "themed":
-                return await call.answer("В этом списке нет места кэпа")
-            prefix = "" if row["kind"] == "themed" else (await db.get_setting(chat, "prefix", "")).strip()  # в тематических приставка не нужна: смотрим только на ник
-            if prefix and u.id not in config.OWNER_IDS and not _has_prefix(u.full_name, prefix):
-                return await call.answer(f"Без приставки встать в список нельзя. Добавьте в имя: {prefix}", show_alert=True)
-            if await in_other_team_list(chat, u.id):
-                return await call.answer("Вы уже записаны в списке другой команды 🙅", show_alert=True)
-            if action == "like":
-                if in_pl or is_c:
-                    return await call.answer("Вы уже в списке")
-                if row["kind"] == "themed":
-                    tslots = json.loads(row["slots"] or "[]")
-                    taken = {p.get("slot") for p in players}
-                    idx = find_slot(tslots, taken, u.full_name, u.username or "")
-                    if u.id in config.OWNER_IDS and (idx is None or idx in taken):
-                        # у владельца ника в имени может не быть — ставим на первое свободное место
-                        idx = next((i for i in range(len(tslots)) if i not in taken), None)
-                        if idx is None:
-                            return await call.answer("Мест нет", show_alert=True)
-                    if idx is None:
-                        free = ", ".join(s["label"] for i, s in enumerate(tslots) if i not in taken)
-                        nm = (u.full_name or "")[:22]
-                        return await call.answer(f"В вашем имени «{nm}» нет ника ни одного места. Свободные: {free}"[:195], show_alert=True)
-                    if idx in taken:
-                        return await call.answer("Это место уже занято", show_alert=True)
-                    me["slot"] = idx
-                    players.append(me)
-                else:
-                    if len(players) >= slots:
-                        return await call.answer("Мест нет", show_alert=True)
-                    players.append(me)
-            else:
-                if not has_cap(row["template"]):
-                    return await call.answer("В списке нет места кэпа")
-                if cap and cap["id"] != u.id:
-                    return await call.answer("Место кэпа занято", show_alert=True)
-                if is_c:
-                    cap = None
-                else:
-                    players = [p for p in players if p["id"] != u.id]
-                    cap = me
-        st = {"captain": cap, "players": players}
-        await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, num))
-        full = is_full(row, st)
-        try:
-            await _edit(call, await full_text(chat, row, st), None if full else list_kb(num, row["kind"] == "themed"))
-        except TelegramBadRequest as e:
-            if "too long" in str(e).lower():
-                await call.answer("Список не помещается в подпись к картинке", show_alert=True)
-            else:
-                raise
-        if full:
+        themed = row["kind"] == "themed"  # в тематических приставка не нужна: смотрим только на ник
+        prefix = "" if themed or action == "dis" else (await db.get_setting(chat, "prefix", "")).strip()
+        st, refusal = _join(row, json.loads(row["state"]), action, u, prefix)
+        if st and action != "dis" and await in_other_team_list(chat, u.id):
+            st, refusal = None, "Вы уже записаны в списке другой команды 🙅"
+        if refusal:
+            return await call.answer(refusal[:195], show_alert=refusal not in ("Вы уже в списке", "Вас нет в списке"))
+        if is_full(row, st):
             await finish_list(chat, num, st)
-        await call.answer()
-    try:
-        from sync import enforce_team
-        asyncio.create_task(enforce_team(bot, chat))
-    except Exception:
-        pass
+        else:
+            await _save_state(chat, num, st)
+        redraw(bot, row, st)
+    await call.answer()
+    from sync import schedule_enforce
+    schedule_enforce(bot, chat)

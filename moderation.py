@@ -4,10 +4,9 @@ from datetime import timedelta
 
 from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
-import config
 import db
-from core import (FLAGS, PERMS, cb, cmd, esc, fmt_dur, get_caps, hide_owner_tags, is_creator, is_owner, mention,
-                  parse_duration, resolve_target, user_link, user_name)
+from core import (FLAGS, PERMS, cb, cmd, drop_caps_cache, esc, fmt_dur, get_caps, hide_owner_tags, is_creator, is_owner,
+                  parse_duration, resolve_target, user_link)
 
 FULL = ChatPermissions(
     can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True,
@@ -155,9 +154,6 @@ async def c_unban(m, args, bot):
     p = await _parse(m, args, bot, with_dur=False)
     if not p:
         return
-    key = config.team_key(m.chat.id)
-    if key and await db.one("SELECT 1 FROM blacklist WHERE team=? AND user_id=?", (key, p[0])):
-        return await m.reply("Он в ЧС этой команды — разбан не поможет. Уберите из ЧС: <code>-чс</code>.")
     try:
         await bot.unban_chat_member(m.chat.id, p[0], only_if_banned=True)
     except Exception as e:
@@ -195,6 +191,7 @@ async def c_add_cap(m, args, bot):
         return await m.reply("Укажите цель: ответом, @ником или ID.")
     await db.x("INSERT INTO caps(chat_id,user_id,perms) VALUES(?,?,?) "
                "ON CONFLICT(chat_id,user_id) DO UPDATE SET perms=excluded.perms", (m.chat.id, uid, json.dumps(list(PERMS))))
+    drop_caps_cache()
     await m.reply(f"👑 {await user_link(uid)} назначен кэпом. Права: <code>.права {uid}</code>")
 
 
@@ -206,6 +203,7 @@ async def c_del_cap(m, args, bot):
     if uid is None:
         return await m.reply("Укажите цель.")
     await db.x("DELETE FROM caps WHERE chat_id=? AND user_id=?", (m.chat.id, uid))
+    drop_caps_cache()
     await m.reply("✅ Кэп снят.")
 
 
@@ -255,6 +253,7 @@ async def on_cp(call, parts, bot):
         return await call.answer("Кэп не найден", show_alert=True)
     caps ^= {perm}
     await db.x("UPDATE caps SET perms=? WHERE chat_id=? AND user_id=?", (json.dumps(sorted(caps)), chat, uid))
+    drop_caps_cache()
     await call.message.edit_reply_markup(reply_markup=await _perm_kb(chat, uid))
     await call.answer()
 
@@ -264,4 +263,5 @@ async def c_reset_caps(m, args, bot):
     if not await _can_manage(bot, m):
         return await m.reply("⚠️ Только владелец бота или создатель чата.")
     await db.x("DELETE FROM caps WHERE chat_id=?", (m.chat.id,))
+    drop_caps_cache()
     await m.reply("🧹 Все кэпы этого чата удалены.")

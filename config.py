@@ -7,10 +7,12 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 # @ники создателя, которых бот никогда не выводит тегом (через запятую, без @)
 OWNER_USERNAMES = {x.lower().lstrip("@") for x in os.getenv("OWNER_USERNAMES", "n0irxs").replace(" ", "").split(",") if x}
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x}
+# Кто может включать тихую команду «анрег» (по умолчанию — владельцы бота)
+UNREG_IDS = {int(x) for x in os.getenv("UNREG_IDS", "").replace(" ", "").split(",") if x} or OWNER_IDS
 
 # Канал, где кэпы вручную выдают баллы (формат строк: Ник (id) - баллы); бот только читает его
 POINTS_CHANNEL_ID = int(os.getenv("POINTS_CHANNEL_ID", "-1003957141651"))
-# Общий список баллов бот ведёт в том же канале (https://t.me/hungergamesbm): висит закреплённым, кэпы правят значения прямо в нём
+# Общий список баллов бот ведёт в том же канале : висит закреплённым, кэпы правят значения прямо в нём
 LIST_CHANNEL_ID = int(os.getenv("LIST_CHANNEL_ID", str(POINTS_CHANNEL_ID)))
 # Номер сообщения со списком больше НЕ зашит в коде: баллы берутся из всех сообщений канала, а сообщение списка бот
 # запоминает сам (при первом запуске — закреплённое сообщение канала). 0 = определять автоматически (рекомендуется).

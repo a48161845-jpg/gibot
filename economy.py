@@ -63,7 +63,8 @@ async def get_home(uid):
 
 
 async def spend_points(uid, amount):
-    await db.x("UPDATE bank SET value=value-? WHERE user_id=?", (amount, uid))
+    """Списывает баллы одним запросом; False, если их не хватает (двойное нажатие кнопки не уведёт баланс в минус)."""
+    return await db.x("UPDATE bank SET value=value-? WHERE user_id=? AND value>=?", (amount, uid, amount)) > 0
 
 
 # ---------- баллы из канала ----------
@@ -92,23 +93,47 @@ def parse_channel_text(text):
     return ok, bad
 
 
-async def _remember_list_user(uid, label):
-    """Человек из списка/канала: сохраняем его @ник (для поиска по нику), а настоящие данные Telegram подтянутся сами.
-    Ник из списка не перезаписывает уже известный и не отбирается у другого человека."""
-    un = label[1:].lower() if re.fullmatch(r"@\w{3,}", label or "") else None
-    r = await db.one("SELECT username FROM users WHERE user_id=?", (uid,))
-    if r is None:
-        await db.x("INSERT INTO users(user_id,name,username) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING", (uid, label, un))
-    elif un and not r["username"] and not await db.one("SELECT 1 FROM users WHERE username=? AND user_id<>?", (un, uid)):
-        await db.x("UPDATE users SET username=? WHERE user_id=? AND (username IS NULL OR username='')", (un, uid))
+async def _prepare_people(entries):
+    """Пачкой (без запросов на каждого человека) запоминает @ники из строк и находит основную команду новых людей.
+    entries: [(uid, подпись)]. Возвращает {uid: текущий баланс} и {uid: команда}. Ник из списка не перезаписывает
+    уже известный и не отбирается у другого человека."""
+    ids = [uid for uid, _ in entries]
+    users = {r["user_id"]: r["username"] for r in await db.q(
+        "SELECT user_id, username FROM users WHERE user_id = ANY(?::bigint[])", (ids,))}
+    wanted = {uid: label[1:].lower() for uid, label in entries if re.fullmatch(r"@\w{3,}", label or "")}
+    taken = {r["username"]: r["user_id"] for r in await db.q(
+        "SELECT user_id, username FROM users WHERE username = ANY(?::text[])", (list(wanted.values()),))} if wanted else {}
+    new_users, new_names = [], []
+    for uid, label in entries:
+        un = wanted.get(uid)
+        if uid not in users:
+            new_users.append((uid, label, un if taken.get(un, uid) == uid else None))
+        elif un and not users[uid] and taken.get(un, uid) == uid:
+            new_names.append((un, uid))
+    await db.many("INSERT INTO users(user_id,name,username) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING", new_users)
+    await db.many("UPDATE users SET username=? WHERE user_id=? AND (username IS NULL OR username='')", new_names)
+    balances = {r["user_id"]: r["value"] for r in await db.q(
+        "SELECT user_id, value FROM bank WHERE user_id = ANY(?::bigint[])", (ids,))}
+    homes = {}
+    for r in await db.q("SELECT user_id, chat_id FROM members WHERE user_id = ANY(?::bigint[])", (ids,)):
+        key = config.team_key(r["chat_id"])
+        if key:  # основная команда нового человека — где его видели; иначе пусто (проставится при первом сообщении)
+            homes.setdefault(r["user_id"], key)
+    return balances, homes
 
 
-async def _guess_home(uid):
-    """Основная команда для нового человека из канала: где его видели; иначе пусто — проставится при первом сообщении в чате команды."""
-    for key, t in config.TEAMS.items():
-        if t["chat_id"] and await db.one("SELECT 1 FROM members WHERE chat_id=? AND user_id=?", (t["chat_id"], uid)):
-            return key
-    return ""
+async def _write_balances(changes, balances, homes, *, absolute):
+    """absolute=True: баланс становится равным значению; False: значение прибавляется."""
+    rows = []
+    for uid, val in changes.items():
+        if uid in balances:
+            new = val if absolute else balances[uid] + val
+            if abs(new - balances[uid]) > 1e-9:
+                rows.append((uid, homes.get(uid, ""), new))
+        else:
+            rows.append((uid, homes.get(uid, ""), val))
+    await db.many("INSERT INTO bank(user_id,home,value,absent) VALUES(?,?,?,0) "
+                  "ON CONFLICT(user_id) DO UPDATE SET value=excluded.value", rows)
 
 
 async def apply_channel_post(bot, chat_id, msg_id, text):
@@ -119,40 +144,38 @@ async def apply_channel_post(bot, chat_id, msg_id, text):
         if uid in new:
             warns.append(f"id {uid} встречается в сообщении дважды — взята последняя строка")
         new[uid], names[uid] = val, name
-    for line in bad:
-        warns.append(f"не понял баллы в строке: {line[:80]}")
+    warns += [f"не понял баллы в строке: {line[:80]}" for line in bad]
     async with _ch_lock:
         old = {r["user_id"]: r["value"] for r in await db.q(
             "SELECT user_id, value FROM ch_points WHERE chat_id=? AND msg_id=?", (chat_id, msg_id))}
-        for uid in set(old) | set(new):
-            delta = new.get(uid, 0.0) - old.get(uid, 0.0)
-            if uid in new:
-                await _remember_list_user(uid, names[uid])  # @ник из строки — для поиска; всё остальное по id
-                await db.x("INSERT INTO ch_points(chat_id,msg_id,user_id,value) VALUES(?,?,?,?) "
-                           "ON CONFLICT(chat_id,msg_id,user_id) DO UPDATE SET value=excluded.value",
-                           (chat_id, msg_id, uid, new[uid]))
-            else:
-                await db.x("DELETE FROM ch_points WHERE chat_id=? AND msg_id=? AND user_id=?", (chat_id, msg_id, uid))
-            if delta:
-                await add_points(uid, delta, await _guess_home(uid))
+        balances, homes = await _prepare_people([(uid, names[uid]) for uid in new])
+        delta = {uid: new.get(uid, 0.0) - old.get(uid, 0.0) for uid in set(old) | set(new)}
+        delta = {uid: d for uid, d in delta.items() if d}
+        extra = [uid for uid in delta if uid not in balances and uid not in new]
+        if extra:  # строку убрали из сообщения, а человека уже нет в базе баллов
+            b2, h2 = await _prepare_people([(uid, "") for uid in extra])
+            balances.update(b2)
+            homes.update(h2)
+        await _write_balances(delta, balances, homes, absolute=False)
+        await db.many("INSERT INTO ch_points(chat_id,msg_id,user_id,value) VALUES(?,?,?,?) "
+                      "ON CONFLICT(chat_id,msg_id,user_id) DO UPDATE SET value=excluded.value",
+                      [(chat_id, msg_id, uid, v) for uid, v in new.items()])
+        await db.many("DELETE FROM ch_points WHERE chat_id=? AND msg_id=? AND user_id=?",
+                      [(chat_id, msg_id, uid) for uid in old if uid not in new])
     return len(new), warns
 
 
 async def apply_list_edit(bot, text):
     """Кэп поправил значения прямо в общем списке бота: баланс человека становится равным написанному (по id)."""
     ok, bad = parse_channel_text(text)
-    warns, seen = [f"не понял баллы в строке: {line[:80]}" for line in bad], set()
+    warns, last, names = [f"не понял баллы в строке: {line[:80]}" for line in bad], {}, {}
+    for uid, name, val in ok:
+        if uid in last:
+            warns.append(f"id {uid} встречается в списке дважды — взята последняя строка")
+        last[uid], names[uid] = val, name
     async with _ch_lock:
-        for uid, name, val in ok:
-            if uid in seen:
-                warns.append(f"id {uid} встречается в списке дважды — взята последняя строка")
-            seen.add(uid)
-            r = await db.one("SELECT value FROM bank WHERE user_id=?", (uid,))
-            await _remember_list_user(uid, name)
-            if r is None:
-                await add_points(uid, val, await _guess_home(uid))
-            elif abs(r["value"] - val) > 1e-9:
-                await db.x("UPDATE bank SET value=? WHERE user_id=?", (val, uid))
+        balances, homes = await _prepare_people([(uid, names[uid]) for uid in last])
+        await _write_balances(last, balances, homes, absolute=True)
     return len(ok), warns
 
 
@@ -206,7 +229,7 @@ async def build_lines():
         "LEFT JOIN list_names l ON l.user_id=b.user_id "
         "ORDER BY b.value DESC, b.user_id ASC")
     now_ts = time.time()
-    lines = []
+    lines, fresh = [], []
     for i, r in enumerate(rows, 1):
         label = r["label"]
         if label is None or now_ts - (r["ts"] or 0) >= LABEL_TTL:
@@ -214,9 +237,10 @@ async def build_lines():
                 label = f"@{r['username']}"
             else:  # без ника и создатель/овнеры (их не тегаем) — просто имя
                 label = _clip(r["name"] or r["user_id"])
-            await db.x("INSERT INTO list_names(user_id,label,ts) VALUES(?,?,?) "
-                       "ON CONFLICT(user_id) DO UPDATE SET label=excluded.label, ts=excluded.ts", (r["user_id"], label, now_ts))
+            fresh.append((r["user_id"], label, now_ts))
         lines.append(hide_owner_tags(f"{i}. {label} | {r['user_id']} - {fmt(r['value'])}"))
+    await db.many("INSERT INTO list_names(user_id,label,ts) VALUES(?,?,?) "
+                  "ON CONFLICT(user_id) DO UPDATE SET label=excluded.label, ts=excluded.ts", fresh)
     return lines
 
 
@@ -390,23 +414,29 @@ async def refresh_channel(bot):
             await db.set_meta("points_pinned", "1")
 
 
-_pending = None
+_refresh = [None, False]  # [задача, нужен ещё один проход]
 
 
-def schedule_refresh(bot, delay=3.0):
-    """Откладывает обновление канала и склеивает серии событий (вход/выход людей) в один запрос."""
-    global _pending
-    if _pending is not None and not _pending.done():
+def schedule_refresh(bot, delay=2.0):
+    """Откладывает обновление списка в канале и склеивает серии событий в один запрос. Изменения, пришедшие во время
+    самого обновления, не теряются — после него будет ещё один проход."""
+    task = _refresh[0]
+    if task is not None and not task.done():
+        _refresh[1] = True
         return
 
     async def run():
         await asyncio.sleep(delay)
-        try:
-            await refresh_channel(bot)
-        except Exception:
-            log.exception("refresh_channel failed")
+        while True:
+            _refresh[1] = False
+            try:
+                await refresh_channel(bot)
+            except Exception:
+                log.exception("refresh_channel failed")
+            if not _refresh[1]:
+                return
 
-    _pending = asyncio.create_task(run())
+    _refresh[0] = asyncio.create_task(run())
 
 
 MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
@@ -490,7 +520,7 @@ async def _plus_minus(m, args, bot, sign):
     if uid is None or amount is None:
         return await m.reply("Формат: <code>+баллы @username 5</code>, <code>+баллы ID 1,5</code> или ответом: <code>+баллы 5</code>")
     await add_points(uid, sign * abs(amount), key)
-    await refresh_channel(bot)
+    schedule_refresh(bot)
     await m.reply(f"{'➕' if sign > 0 else '➖'} {await user_link(uid)}: {'+' if sign > 0 else '-'}{fmt(abs(amount))}. "
                   f"Баланс: <b>{fmt(await get_balance(uid))}</b>")
 
@@ -520,7 +550,7 @@ async def on_cb(call, parts, bot):
             return await call.answer("Нет прав", show_alert=True)
         if parts[2] == "y":
             await db.x("UPDATE bank SET value=0")
-            await refresh_channel(bot)
+            schedule_refresh(bot)
             await call.message.edit_text("🧹 Баллы сброшены.")
         else:
             await call.message.edit_text("Сброс отменён.")
@@ -555,9 +585,8 @@ async def c_transfer(m, args, bot):
     amount = parse_num(rest.split()[0]) if rest.split() else None
     if uid is None or not amount or amount <= 0 or uid == m.from_user.id:
         return await m.reply("Формат: <code>.передать @username 3</code>")
-    if await get_balance(m.from_user.id) < amount:
+    if not await spend_points(m.from_user.id, amount):
         return await m.reply("Недостаточно баллов.")
-    await spend_points(m.from_user.id, amount)
     await add_points(uid, amount, key)
-    await refresh_channel(bot)
+    schedule_refresh(bot)
     await m.reply(f"🔁 {mention(m.from_user.id, m.from_user.full_name)} → {await user_link(uid)}: {fmt(amount)}")
