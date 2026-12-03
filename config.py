@@ -7,8 +7,6 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 # @ники создателя, которых бот никогда не выводит тегом (через запятую, без @)
 OWNER_USERNAMES = {x.lower().lstrip("@") for x in os.getenv("OWNER_USERNAMES", "n0irxs").replace(" ", "").split(",") if x}
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x}
-# Кто может включать тихую команду «анрег» (по умолчанию — владельцы бота)
-UNREG_IDS = {int(x) for x in os.getenv("UNREG_IDS", "").replace(" ", "").split(",") if x} or OWNER_IDS
 
 # Канал, где кэпы вручную выдают баллы (формат строк: Ник (id) - баллы); бот только читает его
 POINTS_CHANNEL_ID = int(os.getenv("POINTS_CHANNEL_ID", "-1003957141651"))

@@ -7,7 +7,7 @@ import re
 import time
 
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import LinkPreviewOptions, InlineKeyboardButton, InlineKeyboardMarkup
 
 import config
 import db
@@ -570,10 +570,29 @@ async def channel_link(bot):
     return link
 
 
+def _post_link(ch, mid):
+    """Прямая ссылка на сообщение канала: публичный канал — t.me/имя/номер, закрытый — t.me/c/…/номер."""
+    mt = re.match(r"https?://t\.me/([A-Za-z]\w{3,})/?$", (config.LIST_CHANNEL_LINK or "").strip())
+    if mt:
+        return f"https://t.me/{mt.group(1)}/{mid}"
+    return f"https://t.me/c/{str(ch)[4:]}/{mid}" if str(ch).startswith("-100") else ""
+
+
 @cmd("!о_баллы")
 async def c_link(m, args, bot):
-    link = await channel_link(bot)
-    await m.reply(f"📊 Баллы: {link}" if link else "Ссылка недоступна: добавьте бота админом в канал.")
+    """Сразу ссылки на сообщения со списком баллов (а не на весь канал)."""
+    state = json.loads(await db.get_meta("points_state", "{}"))
+    posts = [e["id"] for e in state.get("all", []) if e.get("id")] if state.get("ch") == config.LIST_CHANNEL_ID else []
+    links = [l for l in (_post_link(config.LIST_CHANNEL_ID, mid) for mid in posts) if l]
+    if links:
+        if len(links) == 1:
+            text = f"📊 Баллы: {links[0]}"
+        else:
+            text = "📊 Баллы:\n" + "\n".join(f"{n}. {l}" for n, l in enumerate(links, 1))
+    else:
+        link = await channel_link(bot)
+        text = f"📊 Баллы: {link}" if link else "Ссылка недоступна: добавьте бота админом в канал."
+    await m.reply(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 @cmd(".передать")

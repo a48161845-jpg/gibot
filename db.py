@@ -15,6 +15,12 @@ CREATE TABLE IF NOT EXISTS lists(chat_id BIGINT, num INTEGER, template TEXT, sta
     msg_id BIGINT, mode TEXT DEFAULT 'name', photo TEXT, PRIMARY KEY(chat_id,num));
 ALTER TABLE lists ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'normal';
 ALTER TABLE lists ADD COLUMN IF NOT EXISTS slots TEXT;
+-- сообщения по расписанию: once — в дату/время, daily — каждый день или по дням недели, game — за N часов до каждой игры
+CREATE TABLE IF NOT EXISTS sched(id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, kind TEXT NOT NULL, dt TEXT, hhmm TEXT,
+    days TEXT, hours DOUBLE PRECISION, tags INTEGER NOT NULL DEFAULT 0, premium INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL DEFAULT '', mtype TEXT, fid TEXT, by_id BIGINT);
+CREATE INDEX IF NOT EXISTS ix_sched_chat ON sched(chat_id);
+CREATE TABLE IF NOT EXISTS sched_sent(sched_id BIGINT, key TEXT, PRIMARY KEY(sched_id,key));
 -- ЧС команд: по записи на команду; was_home=1 — команда была основной, moved=1 — перенос основной уже обработан
 CREATE TABLE IF NOT EXISTS blacklist(team TEXT, user_id BIGINT, name TEXT, username TEXT, reason TEXT, by_id BIGINT,
     created DOUBLE PRECISION, was_home INTEGER DEFAULT 0, moved INTEGER DEFAULT 0, PRIMARY KEY(team,user_id));
@@ -38,6 +44,9 @@ CREATE TABLE IF NOT EXISTS bank(user_id BIGINT PRIMARY KEY, home TEXT NOT NULL, 
 CREATE INDEX IF NOT EXISTS ix_bank_home ON bank(home);
 -- набранные списки: хранятся до конца игры, чтобы работали проверки (кик, запрет записи в две команды)
 CREATE TABLE IF NOT EXISTS done_lists(chat_id BIGINT, num INTEGER, ids TEXT, until DOUBLE PRECISION, PRIMARY KEY(chat_id,num));
+-- снимок набранного списка: нужен, чтобы кэп мог убрать человека из уже набранного списка
+ALTER TABLE done_lists ADD COLUMN IF NOT EXISTS msg_id BIGINT;
+ALTER TABLE done_lists ADD COLUMN IF NOT EXISTS state TEXT;
 -- что сейчас написано в канале баллов: по каждому сообщению и человеку (чтобы правки кэпов считались разницей)
 CREATE TABLE IF NOT EXISTS ch_points(chat_id BIGINT, msg_id BIGINT, user_id BIGINT, value DOUBLE PRECISION NOT NULL,
     PRIMARY KEY(chat_id,msg_id,user_id));

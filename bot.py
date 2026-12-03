@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, ChatJoinRequest, ChatMemberUpdated, Mes
 
 import config
 import db
-import blacklist, broadcast, games, helpcmd, lists, moderation, shop, snos  # noqa: F401  (регистрируют команды)
+import blacklist, broadcast, games, helpcmd, lists, moderation, scheduled, shop, snos  # noqa: F401  (регистрируют команды)
 import core
 import custom
 import economy
@@ -16,7 +16,6 @@ import mtproto
 import premium_emoji
 import settings
 import sync
-import unreg
 from core import CB, PREFIXES, REG, canon, has_perm, mention
 
 logging.basicConfig(level=logging.INFO)
@@ -37,9 +36,6 @@ class Track(BaseMiddleware):
         return await handler(event, data)
 
 
-# «анрег» стоит первым: упоминания владельца удаляются до любой другой обработки (в том числе у отредактированных сообщений)
-for _event in (dp.message, dp.edited_message):
-    _event.outer_middleware(unreg.UnregMiddleware())
 dp.message.outer_middleware(Track())
 
 

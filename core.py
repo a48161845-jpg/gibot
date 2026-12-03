@@ -201,7 +201,7 @@ async def lookup_user(token):
 async def resolve_target(message, args):
     """Цель: реплей, @username или ID. Возвращает (user_id|None, остаток аргументов)."""
     rep = message.reply_to_message
-    if rep and rep.from_user:
+    if rep and rep.from_user and not rep.from_user.is_bot:  # ответ на сообщение самого бота (например, на список) — не цель
         u = rep.from_user
         await db.touch_user(u.id, u.full_name, u.username)
         return u.id, args.strip()

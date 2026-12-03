@@ -1,12 +1,15 @@
 """Рассылка (только владелец бота).
 
-`.рассылка текст` — или ответом на любое сообщение (тогда уйдёт его копия с картинкой/форматированием).
+`.рассылка текст` — рассылается ВСЁ, что написано после команды (несколько строк, абзацы, жирный/курсив/спойлер/цитаты,
+премиум-эмодзи, ссылки), точь-в-точь как вы написали. Или ответом на любое сообщение — уйдёт его копия.
+К сообщению с картинкой/видео/файлом можно написать команду в подписи — подпись уйдёт без самой команды.
 Бот покажет, как выглядит сообщение, и спросит, кому слать: в личку людям, в чаты команд или и туда и туда.
 В личку попадут все, кого бот знает, но доставится только тем, кто запускал бота (/start) и его не заблокировал.
 """
 import asyncio
 import itertools
 import logging
+import re
 
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -39,39 +42,62 @@ async def _user_ids(bot):
     return [r["user_id"] for r in rows if r["user_id"] != bot.id]
 
 
+def _u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def after_command(msg):
+    """Всё, что написано после команды: (текст, оформление). Оформление — родные entities Telegram (жирный, премиум-эмодзи и т.д.),
+    просто сдвинутые на длину команды, поэтому ничего не теряется и не ломается."""
+    text = msg.text or msg.caption or ""
+    ents = msg.entities or msg.caption_entities or []
+    mt = re.match(r"\S+[ \t]*\n?", text)
+    cut = mt.end() if mt else 0
+    shift = _u16(text[:cut])
+    out = []
+    for e in ents:
+        start, end = max(e.offset, shift), e.offset + e.length
+        if end > start:
+            out.append(e.model_copy(update={"offset": start - shift, "length": end - start}))
+    return text[cut:], out
+
+
 @cmd(".рассылка", perm="owner")
 async def c_broadcast(m, args, bot):
-    parts = (m.html_text or "").split(None, 1)
-    text = parts[1].strip() if len(parts) > 1 else ""
+    body, ents = after_command(m)
     has_media = any(getattr(m, k, None) for k in ("photo", "video", "animation", "document", "audio", "voice"))
     rep = m.reply_to_message
     if has_media:
-        src, caption = m, text           # медиа с подписью в самой команде: подпись = текст после команды (может быть пустой)
-    elif text:
-        src, caption = None, text
+        src = m                                  # подпись к медиа — всё после команды (может быть пустой)
+    elif body.strip():
+        src = None                               # обычное сообщение: рассылаем весь текст после команды
     elif rep:
-        src, caption = rep, None
+        src, body, ents = rep, None, None        # ответом на сообщение — рассылаем его копию как есть
     else:
-        return await m.reply("Формат: <code>.рассылка текст</code> или ответом на сообщение, которое нужно разослать.")
+        return await m.reply("Формат: <code>.рассылка текст</code> (всё после команды уйдёт как есть) "
+                             "или ответом на сообщение, которое нужно разослать.")
     did = next(_ids)
-    _drafts[did] = {"src": src, "text": text, "caption": caption}
+    _drafts[did] = {"src": src, "body": body, "ents": ents}
     await m.reply("📣 <b>Так будет выглядеть сообщение:</b>")
-    if src is None:
-        await m.answer(text)
-    else:
-        await bot.copy_message(m.chat.id, src.chat.id, src.message_id, caption=caption)
+    await _deliver(bot, m.chat.id, _drafts[did])
     users, chats = len(await _user_ids(bot)), len(_team_chats())
     await m.answer("Кому отправить?", reply_markup=_kb(did, users, chats))
 
 
+async def _deliver(bot, chat_id, draft):
+    """Одно сообщение рассылки: parse_mode не нужен — оформление передаётся готовыми entities."""
+    src, body, ents = draft["src"], draft["body"], draft["ents"]
+    if src is None:
+        return await bot.send_message(chat_id, body, entities=ents, parse_mode=None)
+    if body is None:  # копия чужого сообщения целиком
+        return await bot.copy_message(chat_id, src.chat.id, src.message_id)
+    return await bot.copy_message(chat_id, src.chat.id, src.message_id, caption=body, caption_entities=ents, parse_mode=None)
+
+
 async def _send(bot, draft, chat_id):
-    src = draft["src"]
     while True:
         try:
-            if src is None:
-                await bot.send_message(chat_id, draft["text"])
-            else:
-                await bot.copy_message(chat_id, src.chat.id, src.message_id, caption=draft["caption"])
+            await _deliver(bot, chat_id, draft)
             return True
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)

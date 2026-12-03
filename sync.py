@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import blacklist
 import config
 import db
+import scheduled
 from core import cmd, esc, mention, user_name
 from games import FMT, now, run_auto_polls
 
@@ -413,6 +414,7 @@ async def scheduler(bot):
                 if t["chat_id"]:
                     schedule_enforce(bot, t["chat_id"])
             await run_auto_polls(bot)
+            await scheduled.run_due(bot)
             await blacklist.process_week(bot)
             if not join_closed():
                 await flush_join_queue(bot)

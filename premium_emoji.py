@@ -13,6 +13,8 @@
 Важно: Telegram показывает премиум-эмодзи от бота только если у бота есть такая возможность
 (например, у бота куплен дополнительный юзернейм на Fragment); иначе вместо них будут обычные эмодзи.
 """
+import contextlib
+import contextvars
 import re
 
 PREMIUM_EMOJI = {
@@ -210,12 +212,33 @@ def apply_markup(markup):
     return type(markup)(inline_keyboard=new_rows) if changed else markup
 
 
+_disabled = contextvars.ContextVar("premium_emoji_disabled", default=False)
+_CUSTOM = re.compile(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", re.S)
+
+
+@contextlib.contextmanager
+def disabled():
+    """Внутри блока бот шлёт обычные эмодзи: словарь не применяется (вместе со strip_custom убирает и свои премиум-эмодзи)."""
+    token = _disabled.set(True)
+    try:
+        yield
+    finally:
+        _disabled.reset(token)
+
+
+def strip_custom(html):
+    """Заменяет готовые <tg-emoji> в HTML-тексте на обычные эмодзи."""
+    return _CUSTOM.sub(r"\1", html or "")
+
+
 def install(bot):
     """Подключает замену к боту: действует на все отправки и правки сообщений."""
     from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 
     class _Mw(BaseRequestMiddleware):
         async def __call__(self, make_request, b, method):
+            if _disabled.get():
+                return await make_request(b, method)
             try:
                 pm = getattr(method, "parse_mode", "HTML")
                 if type(pm).__name__ == "Default":  # Default("parse_mode") -> значение по умолчанию бота

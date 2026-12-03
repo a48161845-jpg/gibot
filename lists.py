@@ -425,6 +425,24 @@ async def c_delete(m, args, bot):
     await m.reply("🗑 Список удалён.")
 
 
+@cmd(".убрать", ".изсписка", perm="lists")
+async def c_kick(m, args, bot):
+    """Убрать человека из списка (ответом / @ником / ID), даже если список уже набран."""
+    from core import resolve_target, user_link
+    uid, rest = await resolve_target(m, args)
+    w = rest.split()
+    num = int(w[0]) if w and w[0].isdigit() else None
+    if uid is None:
+        return await m.reply("Формат: <code>.убрать @username</code> или ответом на сообщение человека. "
+                             "Можно с номером списка: <code>.убрать @username 2</code>")
+    done = await kick_from_lists(bot, m.chat.id, uid, num)
+    if not done:
+        return await m.reply("Этого человека нет в списках" + (f" №{num}." if num else "."))
+    who = await user_link(uid)
+    lines = [f"✅ {who} убран из списка №{n}" + (" — список снова открыт для записи" if reopened else "") for n, reopened in done]
+    await m.reply("\n".join(lines))
+
+
 # ---------- предпросмотр списков ----------
 MENU_TEXT = "📋 <b>Списки чата</b>\nНажмите номер — покажу этот список. 🖼 — с картинкой, 🎭 — тематический."
 _PROFILE_LINK = re.compile(r'<a href="(?:tg://user\?id=\d+|https://t\.me/\w+)">(.*?)</a>', re.S)
@@ -509,11 +527,15 @@ _pending = {}  # (chat, msg_id) -> последнее состояние соо�
 _drawers = {}
 
 
-def redraw(bot, row, state):
+_AUTO = object()
+
+
+def redraw(bot, row, state, kb=_AUTO):
     """Обновляет сообщение со списком в фоне. Пока идёт одна правка, остальные нажатия склеиваются в следующую —
     кнопки отвечают сразу, а бот не упирается в лимиты Telegram."""
     key = (row["chat_id"], row["msg_id"])
-    kb = None if is_full(row, state) else list_kb(row["num"], row["kind"] == "themed")
+    if kb is _AUTO:
+        kb = None if is_full(row, state) else list_kb(row["num"], row["kind"] == "themed")
     _pending[key] = (full_text(row, state), kb, bool(row["photo"]))
     if key not in _drawers:
         _drawers[key] = asyncio.create_task(_draw(bot, key))
@@ -556,36 +578,78 @@ async def _save_state(chat, num, st):
     await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, num))
 
 
-async def _drop_players(bot, chat, keep, themed=True):
-    """Убирает из запущенных списков всех, для кого keep(человек) == False. Возвращает, сколько убрано."""
-    removed = 0
+def _strip(st, keep):
+    """Состояние без людей, для которых keep(человек) == False. Возвращает (новое состояние, сколько убрано)."""
+    cap = st.get("captain")
+    players = [p for p in st["players"] if keep(p)]
+    new_cap = cap if cap and keep(cap) else None
+    removed = len(st["players"]) - len(players) + (1 if cap and not new_cap else 0)
+    return {"captain": new_cap, "players": players}, removed
+
+
+async def _drop_players(bot, chat, keep, themed=True, nums=None):
+    """Убирает из запущенных списков всех, для кого keep(человек) == False. Возвращает номера затронутых списков."""
+    touched = []
     for r in await db.q("SELECT num FROM lists WHERE chat_id=? AND msg_id IS NOT NULL", (chat,)):
+        if nums and r["num"] not in nums:
+            continue
         async with _lock(chat, r["num"]):
             row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, r["num"]))
             if not row or not row["msg_id"] or (not themed and row["kind"] == "themed"):
                 continue
-            st = json.loads(row["state"])
-            cap = st.get("captain")
-            players = [p for p in st["players"] if keep(p)]
-            new_cap = cap if cap and keep(cap) else None
-            n = len(st["players"]) - len(players) + (1 if cap and not new_cap else 0)
+            st, n = _strip(json.loads(row["state"]), keep)
             if not n:
                 continue
-            removed += n
-            st = {"captain": new_cap, "players": players}
+            touched.append(row["num"])
             await _save_state(chat, row["num"], st)
             redraw(bot, row, st)
-    return removed
+    return touched
 
 
 async def remove_from_lists(bot, chat, uid):
-    """Человек вышел из чата — убираем его из списков игр."""
+    """Человек вышел из чата — убираем его из списков игр (сообщения уже набранных списков не трогаем)."""
     await _drop_players(bot, chat, lambda p: p["id"] != uid)
-    for r in await db.q("SELECT num, ids FROM done_lists WHERE chat_id=?", (chat,)):
+    for r in await db.q("SELECT num, ids, state FROM done_lists WHERE chat_id=?", (chat,)):
         ids = json.loads(r["ids"])
         if uid in ids:
-            ids = [i for i in ids if i != uid]
-            await db.x("UPDATE done_lists SET ids=? WHERE chat_id=? AND num=?", (json.dumps(ids), chat, r["num"]))
+            st = json.loads(r["state"]) if r["state"] else None
+            st = _strip(st, lambda p: p["id"] != uid)[0] if st else None
+            await db.x("UPDATE done_lists SET ids=?, state=? WHERE chat_id=? AND num=?",
+                       (json.dumps([i for i in ids if i != uid]), json.dumps(st) if st else None, chat, r["num"]))
+
+
+async def kick_from_lists(bot, chat, uid, num=None):
+    """Кэп убирает человека из списков — и из идущих, и из уже набранных (набранный после этого снова открывается
+    для записи). Возвращает [(номер списка, True если список снова открыт)]."""
+    nums = {num} if num else None
+    result = [(n, False) for n in await _drop_players(bot, chat, lambda p: p["id"] != uid, nums=nums)]
+    for r in await db.q("SELECT num FROM done_lists WHERE chat_id=?", (chat,)):
+        if nums and r["num"] not in nums:
+            continue
+        async with _lock(chat, r["num"]):
+            done = await db.one("SELECT * FROM done_lists WHERE chat_id=? AND num=?", (chat, r["num"]))
+            if not done or uid not in json.loads(done["ids"]):
+                continue
+            ids = [i for i in json.loads(done["ids"]) if i != uid]
+            row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, r["num"]))
+            if not (row and done["state"] and done["msg_id"]):  # снимка нет (набран в прошлой версии) — правим только учёт
+                await db.x("UPDATE done_lists SET ids=? WHERE chat_id=? AND num=?", (json.dumps(ids), chat, r["num"]))
+                result.append((r["num"], False))
+                continue
+            st, _ = _strip(json.loads(done["state"]), lambda p: p["id"] != uid)
+            old = dict(row, msg_id=done["msg_id"])
+            if row["msg_id"] is None:  # новый набор не запущен — открываем этот же список снова
+                await db.x("UPDATE lists SET state=?, msg_id=? WHERE chat_id=? AND num=?",
+                           (json.dumps(st), done["msg_id"], chat, r["num"]))
+                await db.x("DELETE FROM done_lists WHERE chat_id=? AND num=?", (chat, r["num"]))
+                redraw(bot, old, st, kb=list_kb(r["num"], row["kind"] == "themed"))
+                result.append((r["num"], True))
+            else:  # уже идёт новый набор — правим только текст старого сообщения
+                await db.x("UPDATE done_lists SET ids=?, state=? WHERE chat_id=? AND num=?",
+                           (json.dumps(ids), json.dumps(st), chat, r["num"]))
+                redraw(bot, old, st, kb=None)
+                result.append((r["num"], False))
+    return result
 
 
 async def enforce_prefix(bot, chat):
@@ -618,7 +682,7 @@ async def in_other_team_list(chat_id, uid):
     return bool(other) and uid in await list_ids(other)
 
 
-async def finish_list(chat, num, st):
+async def finish_list(chat, num, st, msg_id=None):
     """Список набран: запоминаем состав до конца игры и сбрасываем сам список (шаблон остаётся)."""
     ids = [p["id"] for p in st["players"]] + ([st["captain"]["id"]] if st.get("captain") else [])
     games = await upcoming(chat)
@@ -626,9 +690,10 @@ async def finish_list(chat, num, st):
         until = (datetime.strptime(games[0]["dt"], FMT) - now()).total_seconds() + 90 * 60 + time.time()
     else:
         until = time.time() + 12 * 3600
-    await db.x("INSERT INTO done_lists(chat_id,num,ids,until) VALUES(?,?,?,?) "
-               "ON CONFLICT(chat_id,num) DO UPDATE SET ids=excluded.ids, until=excluded.until",
-               (chat, num, json.dumps(ids), until))
+    await db.x("INSERT INTO done_lists(chat_id,num,ids,until,msg_id,state) VALUES(?,?,?,?,?,?) "
+               "ON CONFLICT(chat_id,num) DO UPDATE SET ids=excluded.ids, until=excluded.until, "
+               "msg_id=excluded.msg_id, state=excluded.state",
+               (chat, num, json.dumps(ids), until, msg_id, json.dumps(st)))
     await db.x("UPDATE lists SET state=?, msg_id=NULL WHERE chat_id=? AND num=?", (empty_state(), chat, num))
 
 
@@ -733,7 +798,7 @@ async def on_cb(call, parts, bot):
         if refusal:
             return await call.answer(refusal[:195], show_alert=refusal not in ("Вы уже в списке", "Вас нет в списке"))
         if is_full(row, st):
-            await finish_list(chat, num, st)
+            await finish_list(chat, num, st, row["msg_id"])
         else:
             await _save_state(chat, num, st)
         redraw(bot, row, st)
