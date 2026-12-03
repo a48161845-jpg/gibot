@@ -123,7 +123,9 @@ async def c_add(m, args, bot):
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         (m.chat.id, spec["kind"], spec.get("dt"), spec.get("hhmm"), spec.get("days"), spec.get("hours"),
          spec["tags"], spec["premium"], text, mtype, fid, m.from_user.id))
-    await m.reply(f"✅ Сообщение №{row['id']} запланировано: {describe({**dict.fromkeys(("dt", "hhmm", "days", "hours")), **spec})}\n"
+    schedule = dict.fromkeys(("dt", "hhmm", "days", "hours"))
+    schedule.update(spec)
+    await m.reply(f"✅ Сообщение №{row['id']} запланировано: {describe(schedule)}\n"
                   f"Список: <code>.сообщения</code> · удалить: <code>-сообщение {row['id']}</code>")
 
 
