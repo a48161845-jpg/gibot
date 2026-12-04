@@ -11,7 +11,7 @@ from aiogram.types import LinkPreviewOptions, InlineKeyboardButton, InlineKeyboa
 
 import config
 import db
-from core import (cb, cmd, esc, fmt, has_perm, hide_owner_tags, lookup_user, mention, parse_num,
+from core import (cb, cmd, esc, fmt, has_perm, lookup_user, mention, parse_num,
                   points_word, resolve_target, user_link, user_name)
 
 log = logging.getLogger("economy")
@@ -232,13 +232,16 @@ async def build_lines():
     lines, fresh = [], []
     for i, r in enumerate(rows, 1):
         label = r["label"]
-        if label is None or now_ts - (r["ts"] or 0) >= LABEL_TTL:
-            if r["username"] and r["user_id"] not in config.OWNER_IDS:
+        owner = r["user_id"] in config.OWNER_IDS or r["user_id"] in config.GROUP_OWNER_IDS
+        refresh = label is None or now_ts - (r["ts"] or 0) >= LABEL_TTL
+        refresh |= owner and bool(r["username"]) and label != f"@{r['username']}"
+        if refresh:
+            if r["username"]:
                 label = f"@{r['username']}"
-            else:  # без ника и создатель/овнеры (их не тегаем) — просто имя
+            else:
                 label = _clip(r["name"] or r["user_id"])
             fresh.append((r["user_id"], label, now_ts))
-        lines.append(hide_owner_tags(f"{i}. {label} | {r['user_id']} - {fmt(r['value'])}"))
+        lines.append(f"{i}. {label} | {r['user_id']} - {fmt(r['value'])}")
     await db.many("INSERT INTO list_names(user_id,label,ts) VALUES(?,?,?) "
                   "ON CONFLICT(user_id) DO UPDATE SET label=excluded.label, ts=excluded.ts", fresh)
     return lines
@@ -468,7 +471,7 @@ async def c_points(m, args, bot):
         for i, r in enumerate(rows, 1):
             if r["value"] != prev:
                 place, prev = i, r["value"]
-            lines.append(f"{MEDALS.get(place, f'{place}.')} {hide_owner_tags(esc(r['name'] or r['user_id']))} — <b>{fmt(r['value'])}</b>")
+            lines.append(f"{MEDALS.get(place, f'{place}.')} {esc(r['name'] or r['user_id'])} — <b>{fmt(r['value'])}</b>")
         me = await db.one("SELECT value FROM bank WHERE user_id=?", (m.from_user.id,))
         if me is not None and all(r["user_id"] != m.from_user.id for r in rows):
             p, _ = await _place(me["value"])
@@ -480,7 +483,7 @@ async def c_points(m, args, bot):
         if a:
             return await m.reply("Не нашёл такого человека. Укажите @ник или id (ищу и по списку баллов), либо ответьте на его сообщение.")
         uid = m.from_user.id
-    name = hide_owner_tags(esc(await user_name(uid)))
+    name = esc(await user_name(uid))
     bal = await get_balance(uid)
     await m.reply(f"💎 Баланс {name}: {fmt(bal)} {points_word(bal)}")
 

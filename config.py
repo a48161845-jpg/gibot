@@ -4,9 +4,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-# @ники создателя, которых бот никогда не выводит тегом (через запятую, без @)
+# @ники создателя, защищённые от снятия регистрации (через запятую, без @)
 OWNER_USERNAMES = {x.lower().lstrip("@") for x in os.getenv("OWNER_USERNAMES", "n0irxs").replace(" ", "").split(",") if x}
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x}
+GROUP_OWNER_IDS = {int(x) for x in os.getenv("GROUP_OWNER_IDS", "").replace(" ", "").split(",") if x}
 
 # Канал, где кэпы вручную выдают баллы (формат строк: Ник (id) - баллы); бот только читает его
 POINTS_CHANNEL_ID = int(os.getenv("POINTS_CHANNEL_ID", "-1003957141651"))

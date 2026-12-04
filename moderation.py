@@ -5,7 +5,7 @@ from datetime import timedelta
 from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
 import db
-from core import (FLAGS, PERMS, cb, cmd, drop_caps_cache, esc, fmt_dur, get_caps, hide_owner_tags, is_creator, is_owner,
+from core import (FLAGS, PERMS, cb, cmd, drop_caps_cache, esc, fmt_dur, get_caps, is_bot_owner, is_creator, is_owner,
                   parse_duration, resolve_target, user_link)
 
 FULL = ChatPermissions(
@@ -25,7 +25,7 @@ async def _parse(m, args, bot, with_dur=True):
     if uid is None:
         await m.reply("Укажите цель: ответом на сообщение, @ником или ID.")
         return None
-    if is_owner(uid) or uid == bot.id:
+    if is_bot_owner(uid) or uid == bot.id:
         await m.reply("Создателя и бота трогать нельзя 😎")
         return None
     dur = None
@@ -38,7 +38,7 @@ async def _parse(m, args, bot, with_dur=True):
 
 
 def _why(reason):
-    return f"\nПричина: {hide_owner_tags(esc(reason))}" if reason else ""
+    return f"\nПричина: {esc(reason)}" if reason else ""
 
 
 ACTIONS = {"warn": "⚠️ варн", "unwarn": "✅ снят варн", "autokick": "🚪 автокик", "mute": "🔇 мут", "unmute": "🔊 размут",

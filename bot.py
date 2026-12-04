@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, ChatJoinRequest, ChatMemberUpdated, Mes
 
 import config
 import db
-import blacklist, broadcast, games, helpcmd, lists, moderation, scheduled, shop, snos  # noqa: F401  (регистрируют команды)
+import blacklist, broadcast, games, helpcmd, lists, moderation, shop, snos  # noqa: F401  (регистрируют команды)
 import core
 import custom
 import economy
@@ -119,6 +119,11 @@ async def join_req(req: ChatJoinRequest, bot: Bot):
 @dp.chat_member()
 async def chat_member(upd: ChatMemberUpdated, bot: Bot):
     await sync.on_chat_member(upd, bot)
+
+
+@dp.my_chat_member()
+async def my_chat_member(upd: ChatMemberUpdated, bot: Bot):
+    await sync.on_my_chat_member(upd, bot)
 
 
 async def main():

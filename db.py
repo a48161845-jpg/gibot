@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS lists(chat_id BIGINT, num INTEGER, template TEXT, sta
     msg_id BIGINT, mode TEXT DEFAULT 'name', photo TEXT, PRIMARY KEY(chat_id,num));
 ALTER TABLE lists ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'normal';
 ALTER TABLE lists ADD COLUMN IF NOT EXISTS slots TEXT;
+ALTER TABLE lists ADD COLUMN IF NOT EXISTS roster_until DOUBLE PRECISION;
+UPDATE lists SET roster_until=EXTRACT(EPOCH FROM NOW())+43200
+WHERE roster_until IS NULL AND
+    (COALESCE(jsonb_array_length(state::jsonb->'players'),0)>0 OR
+     COALESCE(state::jsonb->'captain','null'::jsonb)<>'null'::jsonb);
 -- сообщения по расписанию: once — в дату/время, daily — каждый день или по дням недели, game — за N часов до каждой игры
 CREATE TABLE IF NOT EXISTS sched(id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, kind TEXT NOT NULL, dt TEXT, hhmm TEXT,
     days TEXT, hours DOUBLE PRECISION, tags INTEGER NOT NULL DEFAULT 0, premium INTEGER NOT NULL DEFAULT 0,

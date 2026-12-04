@@ -16,7 +16,7 @@ from aiogram.types import LinkPreviewOptions
 
 import config
 import db
-from core import cmd, esc, get_caps, hide_owner_tags, is_owner, resolve_target, user_link
+from core import cmd, esc, get_caps, is_bot_owner, resolve_target, user_link
 
 log = logging.getLogger("blacklist")
 
@@ -154,7 +154,7 @@ async def _target(m, args, bot):
     if uid is None:
         await m.reply("Укажите цель: ответом на сообщение, @ником или ID.")
         return None
-    if is_owner(uid) or uid == bot.id or uid == m.from_user.id:
+    if is_bot_owner(uid) or uid == bot.id or uid == m.from_user.id:
         await m.reply("Создателя, бота и себя в ЧС добавлять нельзя 😎")
         return None
     for k in _teams():
@@ -165,7 +165,7 @@ async def _target(m, args, bot):
 
 
 def _why(reason):
-    return f"\nПричина: {hide_owner_tags(esc(reason))}" if reason else ""
+    return f"\nПричина: {esc(reason)}" if reason else ""
 
 
 async def _show(m, key):
@@ -176,7 +176,7 @@ async def _show(m, key):
     for r in rows:
         who = esc(r["name"] or "без имени") + (f" (@{esc(r['username'])})" if r["username"] else "")
         d = time.strftime("%d.%m.%Y", time.localtime(r["created"]))
-        lines.append(f"• {who} — <code>{r['user_id']}</code>, {d}" + (f" — {hide_owner_tags(esc(r['reason']))}" if r["reason"] else ""))
+        lines.append(f"• {who} — <code>{r['user_id']}</code>, {d}" + (f" — {esc(r['reason'])}" if r["reason"] else ""))
     await m.reply("\n".join(lines))
 
 

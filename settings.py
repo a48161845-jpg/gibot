@@ -10,7 +10,7 @@ from aiogram.types import InlineKeyboardMarkup as KB
 import config
 import custom
 import db
-from core import cb, cmd, esc, has_perm, hide_owner_tags, mention, parse_num
+from core import cb, cmd, esc, has_perm, mention, parse_num
 from games import PALETTE, PRIZE, prize_template
 
 PENDING = {}  # (chat, user) -> (действие, аргумент, время)
@@ -440,10 +440,10 @@ async def c_tag(m, args, bot):
     limit = max(int(float(await S(m.chat.id, "tag_limit", "5"))), 1)
     delay = float(await S(m.chat.id, "tag_delay", "2"))
     rows = await db.q("SELECT m.user_id, u.name FROM members m LEFT JOIN users u ON u.user_id=m.user_id WHERE m.chat_id=?", (m.chat.id,))
-    people = [r for r in rows if r["user_id"] != bot.id and r["user_id"] not in config.OWNER_IDS]
+    people = [r for r in rows if r["user_id"] != bot.id]
     if not people:
         return await m.reply("Пока никого не знаю в этом чате.")
-    text = hide_owner_tags(esc(args or "Общий сбор!"))
+    text = esc(args or "Общий сбор!")
     rep = m.reply_to_message
     for i in range(0, len(people), limit):
         part = " ".join(mention(r["user_id"], r["name"] or "·") for r in people[i:i + limit])

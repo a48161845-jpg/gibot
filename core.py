@@ -72,29 +72,7 @@ def parse_num(s):
 
 
 def mention(uid, name):
-    if uid in config.OWNER_IDS:  # создателя бот нигде не тегает — просто имя, без уведомления
-        return esc(name)
     return f'<a href="tg://user?id={uid}">{esc(name)}</a>'
-
-
-_OWNER_AT = None
-
-
-def hide_owner_tags(text):
-    """Убирает возможность тегнуть создателя: @ник превращается в обычный текст, ссылки tg://user?id=... — в имя."""
-    global _OWNER_AT
-    if not text:
-        return text
-    names = set(config.OWNER_USERNAMES)
-    if _OWNER_AT is None or _OWNER_AT[0] != names:
-        rx = re.compile(r"@(" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?!\w)", re.I) if names else None
-        _OWNER_AT = (names, rx)
-    rx = _OWNER_AT[1]
-    if rx:
-        text = rx.sub(lambda m: m.group(1), text)  # «@n0irxs» -> «n0irxs»: просто слово, уведомления нет
-    for oid in config.OWNER_IDS:
-        text = re.sub(rf'<a href="tg://user\?id={oid}">(.*?)</a>', r"\1", text)
-    return text
 
 
 async def user_name(uid):
@@ -110,6 +88,10 @@ async def user_link(uid):
 
 
 def is_owner(uid):
+    return uid in config.OWNER_IDS or uid in config.GROUP_OWNER_IDS
+
+
+def is_bot_owner(uid):
     return uid in config.OWNER_IDS
 
 

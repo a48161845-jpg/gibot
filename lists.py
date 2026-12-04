@@ -6,7 +6,7 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
@@ -229,7 +229,7 @@ def find_slot(slots, taken, full_name, username=""):
 def link_label(p):
     """Нажавший встаёт на место ссылкой на профиль: есть @юзернейм — t.me/ник, нет — tg://user?id. Текст ссылки — его имя."""
     name = p["name"] if len(p["name"]) <= 40 else p["name"][:39] + "…"
-    if p.get("username") and p["id"] not in config.OWNER_IDS:
+    if p.get("username"):
         return f'<a href="https://t.me/{p["username"]}">{esc(name)}</a>'
     return mention(p["id"], name)
 
@@ -265,7 +265,7 @@ def has_cap(tpl):
 
 
 def label(u, mode):
-    if mode == "username" and u.get("username") and u["id"] not in config.OWNER_IDS:
+    if mode == "username" and u.get("username"):
         return "@" + u["username"]
     name = u["name"] if len(u["name"]) <= 40 else u["name"][:39] + "…"
     return mention(u["id"], name)
@@ -388,7 +388,7 @@ async def c_create(m, args, bot):
     photo = _photo_id(m) or _photo_id(m.reply_to_message)
     await db.x(
         "INSERT INTO lists(chat_id,num,template,state,msg_id,mode,photo,kind,slots) VALUES(?,?,?,?,NULL,'name',?,?,?) "
-        "ON CONFLICT(chat_id,num) DO UPDATE SET template=excluded.template,state=excluded.state,msg_id=NULL,"
+        "ON CONFLICT(chat_id,num) DO UPDATE SET template=excluded.template,state=excluded.state,msg_id=NULL,roster_until=NULL,"
         "photo=COALESCE(excluded.photo, lists.photo), kind=excluded.kind, slots=excluded.slots",
         (m.chat.id, num, tpl, empty_state(), photo, kind,
          json.dumps(slots, ensure_ascii=False) if slots else None))
@@ -411,7 +411,7 @@ async def c_call(m, args, bot):
     row = await db.one("SELECT mode FROM lists WHERE chat_id=? AND num=?", (m.chat.id, num))
     if not row:
         return await m.reply("Такого списка нет.")
-    await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (empty_state(), m.chat.id, num))
+    await db.x("UPDATE lists SET state=?, roster_until=NULL WHERE chat_id=? AND num=?", (empty_state(), m.chat.id, num))
     await m.answer(f"Настройка списка №{num} (список очищен):", reply_markup=setup_kb(num, row["mode"]))
 
 
@@ -574,8 +574,27 @@ def _lock(chat, num):
     return _locks.setdefault((chat, num), asyncio.Lock())
 
 
-async def _save_state(chat, num, st):
-    await db.x("UPDATE lists SET state=? WHERE chat_id=? AND num=?", (json.dumps(st), chat, num))
+async def _roster_expiry(chat):
+    n = now()
+    since = (n - timedelta(minutes=config.GAME_LENGTH_MIN)).strftime(FMT)
+    game = await db.one("SELECT dt FROM games WHERE chat_id=? AND dt>=? ORDER BY dt LIMIT 1", (chat, since))
+    if game:
+        start = datetime.strptime(game["dt"], FMT)
+        remaining = max((start - n).total_seconds(), 0)
+        return time.time() + remaining + (config.GAME_LENGTH_MIN + 30) * 60
+    return time.time() + 12 * 3600
+
+
+async def _save_state(chat, num, st, refresh_expiry=False):
+    has_players = bool(st.get("players") or st.get("captain"))
+    if refresh_expiry:
+        until = await _roster_expiry(chat) if has_players else None
+        await db.x("UPDATE lists SET state=?, roster_until=? WHERE chat_id=? AND num=?",
+                   (json.dumps(st), until, chat, num))
+    else:
+        await db.x("UPDATE lists SET state=?, roster_until=CASE WHEN ? THEN roster_until ELSE NULL END "
+                   "WHERE chat_id=? AND num=?",
+                   (json.dumps(st), has_players, chat, num))
 
 
 def _strip(st, keep):
@@ -662,9 +681,9 @@ async def enforce_prefix(bot, chat):
 
 
 async def list_ids(chat_id):
-    """Все, кто записан в списки чата: идущие сейчас + набранные, пока не прошла игра."""
+    """Люди в незавершённых списках до срока игры/12 часов, плюс уже набранные списки."""
     ids = set()
-    for r in await db.q("SELECT state FROM lists WHERE chat_id=?", (chat_id,)):
+    for r in await db.q("SELECT state FROM lists WHERE chat_id=? AND roster_until>?", (chat_id, time.time())):
         st = json.loads(r["state"])
         ids |= {p["id"] for p in st.get("players", [])}
         if st.get("captain"):
@@ -694,7 +713,27 @@ async def finish_list(chat, num, st, msg_id=None):
                "ON CONFLICT(chat_id,num) DO UPDATE SET ids=excluded.ids, until=excluded.until, "
                "msg_id=excluded.msg_id, state=excluded.state",
                (chat, num, json.dumps(ids), until, msg_id, json.dumps(st)))
-    await db.x("UPDATE lists SET state=?, msg_id=NULL WHERE chat_id=? AND num=?", (empty_state(), chat, num))
+    await db.x("UPDATE lists SET state=?, msg_id=NULL, roster_until=NULL WHERE chat_id=? AND num=?",
+               (empty_state(), chat, num))
+
+
+async def expire_rosters(bot):
+    """Очищает незаполненные составы после игры (или через 12 часов без расписания)."""
+    expired = await db.q("SELECT chat_id,num FROM lists WHERE msg_id IS NOT NULL AND roster_until<=?", (time.time(),))
+    for item in expired:
+        chat, num = item["chat_id"], item["num"]
+        async with _lock(chat, num):
+            row = await db.one("SELECT * FROM lists WHERE chat_id=? AND num=?", (chat, num))
+            if not row or row["roster_until"] is None or row["roster_until"] > time.time():
+                continue
+            state = json.loads(row["state"])
+            if state.get("players") or state.get("captain"):
+                state = json.loads(empty_state())
+                await db.x("UPDATE lists SET state=?, roster_until=NULL WHERE chat_id=? AND num=?",
+                           (json.dumps(state), chat, num))
+                redraw(bot, row, state)
+            else:
+                await db.x("UPDATE lists SET roster_until=NULL WHERE chat_id=? AND num=?", (chat, num))
 
 
 async def _post_list(bot, chat, num, row, state):
@@ -774,6 +813,12 @@ async def on_cb(call, parts, bot):
         if not row:
             return await call.answer("Список удалён", show_alert=True)
 
+        if row["roster_until"] is not None and row["roster_until"] <= time.time():
+            state = json.loads(empty_state())
+            await db.x("UPDATE lists SET state=?, roster_until=NULL WHERE chat_id=? AND num=?",
+                       (json.dumps(state), chat, num))
+            row = dict(row, state=json.dumps(state), roster_until=None)
+
         if action in ("mn", "mu", "go"):
             if not await has_perm(chat, u.id, "lists"):
                 return await call.answer("Нет прав", show_alert=True)
@@ -800,7 +845,7 @@ async def on_cb(call, parts, bot):
         if is_full(row, st):
             await finish_list(chat, num, st, row["msg_id"])
         else:
-            await _save_state(chat, num, st)
+            await _save_state(chat, num, st, refresh_expiry=True)
         redraw(bot, row, st)
     await call.answer()
     from sync import schedule_enforce

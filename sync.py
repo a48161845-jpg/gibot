@@ -6,11 +6,26 @@ from datetime import datetime, timedelta
 import blacklist
 import config
 import db
-import scheduled
-from core import cmd, esc, mention, user_name
+from core import cmd, esc, is_bot_owner, mention, user_name
 from games import FMT, now, run_auto_polls
 
 log = logging.getLogger("sync")
+
+BOT_RIGHT_LABELS = {
+    "can_restrict_members": "Блокировать участников (бан, мут, кик и разбан владельца бота)",
+    "can_invite_users": "Приглашать участников и принимать заявки",
+    "can_pin_messages": "Закреплять сообщения",
+    "can_promote_members": "Назначать владельца бота администратором",
+}
+OWNER_ADMIN_RIGHTS = {
+    "can_change_info": True,
+    "can_delete_messages": True,
+    "can_invite_users": True,
+    "can_restrict_members": True,
+    "can_pin_messages": True,
+    "can_promote_members": True,
+    "can_manage_video_chats": True,
+}
 
 
 async def team_list_ids(chat_id):
@@ -27,6 +42,72 @@ async def window_active(chat_id):
         if -config.GAME_LENGTH_MIN * 60 <= left <= window:  # игра идёт GAME_LENGTH_MIN минут (20:00–21:00)
             return True
     return False
+
+
+async def _report_bot_setup(bot, chat_id, actor, missing, errors=()):
+    who = mention(actor.id, actor.full_name) if actor else "Администратор"
+    if missing:
+        lines = [f"{who}, для работы бота нужны права администратора:"]
+    else:
+        lines = [f"{who}, не удалось завершить настройку прав владельца бота:"]
+    lines.extend(f"• {BOT_RIGHT_LABELS[right]}" for right in missing)
+    if errors:
+        lines.extend(f"• Не удалось назначить владельца бота: {esc(error)}" for error in errors)
+    try:
+        await bot.send_message(chat_id, "\n".join(lines))
+    except Exception:
+        log.exception("could not report missing bot rights in chat %s", chat_id)
+
+
+async def ensure_owner_admin(bot, chat_id, actor=None):
+    """Promote configured bot owners and set their Telegram admin title."""
+    try:
+        bot_member = await bot.get_chat_member(chat_id, bot.id)
+    except Exception:
+        log.exception("could not inspect bot rights in chat %s", chat_id)
+        required = list(BOT_RIGHT_LABELS)
+        if not config.OWNER_IDS:
+            required.remove("can_promote_members")
+        await _report_bot_setup(bot, chat_id, actor, required)
+        return
+
+    required = dict(BOT_RIGHT_LABELS)
+    if not config.OWNER_IDS:
+        required.pop("can_promote_members")
+    missing = [right for right in required
+               if bot_member.status != "administrator" or not getattr(bot_member, right, False)]
+    if missing:
+        await _report_bot_setup(bot, chat_id, actor, missing)
+        return
+
+    errors = []
+    for uid in config.OWNER_IDS:
+        try:
+            member = await bot.get_chat_member(chat_id, uid)
+            if member.status in ("left", "kicked", "restricted"):
+                continue
+            if member.status != "creator" and member.status != "administrator":
+                await bot.promote_chat_member(chat_id, uid, **OWNER_ADMIN_RIGHTS)
+            if member.status != "creator" and getattr(member, "custom_title", None) != "tex.adm":
+                try:
+                    await bot.set_chat_administrator_custom_title(chat_id, uid, "tex.adm")
+                except Exception as e:
+                    log.warning("could not set bot owner admin title for %s in chat %s: %s", uid, chat_id, e)
+                    errors.append(f"{uid} (tex.adm): {e}")
+        except Exception as e:
+            log.exception("could not promote bot owner %s in chat %s", uid, chat_id)
+            errors.append(f"{uid}: {e}")
+    if errors:
+        await _report_bot_setup(bot, chat_id, actor, (), errors)
+
+
+async def on_my_chat_member(upd, bot):
+    """Check bot permissions when it is added to a group or promoted."""
+    if upd.chat.type not in ("group", "supergroup"):
+        return
+    if upd.new_chat_member.user.id != bot.id or upd.new_chat_member.status not in ("member", "administrator"):
+        return
+    await ensure_owner_admin(bot, upd.chat.id, upd.from_user)
 
 
 def join_closed():
@@ -49,7 +130,8 @@ async def belongs_to_other(chat_id, uid):
 
 async def _kick_from(bot, chat, uids, text_fn, kicked, errors):
     """Исключает людей из чата chat (кроме админов Telegram, кэпов этого чата, создателя и бота)."""
-    safe = set(config.OWNER_IDS) | {bot.id} | {r["user_id"] for r in await db.q("SELECT user_id FROM caps WHERE chat_id=?", (chat,))}
+    safe = (set(config.OWNER_IDS) | set(config.GROUP_OWNER_IDS) | {bot.id}
+            | {r["user_id"] for r in await db.q("SELECT user_id FROM caps WHERE chat_id=?", (chat,))})
     uids = [u for u in uids if u not in safe]
     if not uids:
         return
@@ -205,7 +287,7 @@ async def on_join_request(req, bot):
     other = config.TEAMS[config.other_team(key)]["chat_id"]
     uid = req.from_user.id
     dm = getattr(req, "user_chat_id", None) or uid
-    if uid in config.OWNER_IDS:  # создатель заходит всегда: без закрытого входа и проверок
+    if uid in config.OWNER_IDS or uid in config.GROUP_OWNER_IDS:
         try:
             await bot.approve_chat_join_request(req.chat.id, uid)
         except Exception as e:
@@ -356,7 +438,7 @@ async def daily_check(bot):
     from economy import refresh_channel
     report = await sync_members(bot)
     chats = [(key, t["chat_id"]) for key, t in config.TEAMS.items() if t["chat_id"]]
-    protected = set(config.OWNER_IDS)
+    protected = set(config.OWNER_IDS) | set(config.GROUP_OWNER_IDS)
     for _, cid in chats:
         try:
             protected |= {a.user.id for a in await bot.get_chat_administrators(cid) if a.status == "creator"}
@@ -389,10 +471,20 @@ async def daily_check(bot):
 async def on_chat_member(upd, bot):
     """Вход/выход участника: обновляем базу, списки игр и список баллов в канале."""
     key = config.team_key(upd.chat.id)
-    uid = upd.new_chat_member.user.id
+    user = upd.new_chat_member.user
+    uid = user.id
     st = upd.new_chat_member.status
+    if is_bot_owner(uid) and st == "kicked":
+        try:
+            await bot.unban_chat_member(upd.chat.id, uid, only_if_banned=True)
+            tag = f"@{user.username}" if user.username else mention(uid, user.full_name)
+            await bot.send_message(upd.chat.id, f"⚠️ Владельца бота {tag} нельзя банить.")
+        except Exception:
+            log.exception("could not restore bot owner %s in chat %s", uid, upd.chat.id)
+    if uid in config.OWNER_IDS and st in ("member", "administrator"):
+        await ensure_owner_admin(bot, upd.chat.id, upd.from_user)
     if st in ("member", "administrator", "creator", "restricted"):
-        await db.touch_user(uid, upd.new_chat_member.user.full_name, upd.new_chat_member.user.username)
+        await db.touch_user(uid, user.full_name, user.username)
         await db.add_member(upd.chat.id, uid)
         if key:
             await db.x("UPDATE bank SET absent=0 WHERE user_id=? AND home=?", (uid, key))
@@ -414,7 +506,8 @@ async def scheduler(bot):
                 if t["chat_id"]:
                     schedule_enforce(bot, t["chat_id"])
             await run_auto_polls(bot)
-            await scheduled.run_due(bot)
+            from lists import expire_rosters
+            await expire_rosters(bot)
             await blacklist.process_week(bot)
             if not join_closed():
                 await flush_join_queue(bot)

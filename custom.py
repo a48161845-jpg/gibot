@@ -7,7 +7,7 @@ import re
 
 import config
 import db
-from core import PREFIXES, REG, canon, cmd, esc, hide_owner_tags, mention
+from core import PREFIXES, REG, canon, cmd, esc, mention
 
 MODES = {"start": "с аргументами", "exact": "точно"}
 MODE_WORDS = {"начало": "start", "точно": "exact"}
@@ -47,9 +47,9 @@ async def _vars(m, args):
     v = {
         "args": args.strip(), "текст": args.strip(),
         "name": u.full_name, "имя": first, "first": first, "last": last, "фамилия": last,
-        "username": f"@{u.username}" if u.username and u.id not in config.OWNER_IDS else u.full_name, "id": str(u.id),
+        "username": f"@{u.username}" if u.username else u.full_name, "id": str(u.id),
         "mention": mention(u.id, u.full_name),
-        "reply": r.full_name if r else "", "reply_username": (f"@{r.username}" if r.username and r.id not in config.OWNER_IDS else r.full_name) if r else "",
+        "reply": r.full_name if r else "", "reply_username": (f"@{r.username}" if r.username else r.full_name) if r else "",
         "replyid": str(r.id) if r else "", "replymention": mention(r.id, r.full_name) if r else "",
         "points": bal, "total": bal, "баллы": bal,
         "team": config.TEAMS[home]["title"] if home in config.TEAMS else "", "chat": m.chat.title or "",
@@ -65,7 +65,7 @@ async def render(m, text, args):
     raw = ("mention", "replymention")
     v = {k: (x if k in raw else esc(x)) for k, x in (await _vars(m, args)).items()}
     out = re.sub(r"\{([^{}]+)\}", lambda mo: v.get(_norm_var(mo.group(1)), mo.group(0)), text)
-    return hide_owner_tags(out)  # создателя (@n0irxs) тегнуть через ответ бота нельзя, даже если ник вписали в текст
+    return out
 
 
 # ---------- хранилище ----------
@@ -170,7 +170,7 @@ async def run_custom(m, text, bot):
         else:
             await bot.send_message(m.chat.id, out, **kw)
     except Exception:
-        await bot.send_message(m.chat.id, hide_owner_tags(esc(out)) or "…")
+        await bot.send_message(m.chat.id, esc(out) or "…")
     return True
 
 
