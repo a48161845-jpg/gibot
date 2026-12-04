@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import blacklist
 import config
@@ -10,12 +12,16 @@ from core import cmd, esc, is_bot_owner, mention, user_name
 from games import FMT, now, run_auto_polls
 
 log = logging.getLogger("sync")
+HEALTH_CHECK_INTERVAL = 5 * 60
 
 BOT_RIGHT_LABELS = {
+    "can_change_info": "Изменять информацию о группе",
+    "can_delete_messages": "Удалять сообщения",
     "can_restrict_members": "Блокировать участников (бан, мут, кик и разбан владельца бота)",
     "can_invite_users": "Приглашать участников и принимать заявки",
     "can_pin_messages": "Закреплять сообщения",
     "can_promote_members": "Назначать владельца бота администратором",
+    "can_manage_video_chats": "Управлять видеочатами",
 }
 OWNER_ADMIN_RIGHTS = {
     "can_change_info": True,
@@ -26,6 +32,7 @@ OWNER_ADMIN_RIGHTS = {
     "can_promote_members": True,
     "can_manage_video_chats": True,
 }
+BASE_BOT_RIGHTS = ("can_restrict_members", "can_invite_users", "can_pin_messages")
 
 
 async def team_list_ids(chat_id):
@@ -45,6 +52,10 @@ async def window_active(chat_id):
 
 
 async def _report_bot_setup(bot, chat_id, actor, missing, errors=()):
+    signature = json.dumps({"missing": missing, "errors": list(errors)}, sort_keys=True)
+    previous = await db.one("SELECT notice_state FROM managed_chats WHERE chat_id=?", (chat_id,))
+    if previous and previous["notice_state"] == signature:
+        return
     who = mention(actor.id, actor.full_name) if actor else "Администратор"
     if missing:
         lines = [f"{who}, для работы бота нужны права администратора:"]
@@ -55,25 +66,26 @@ async def _report_bot_setup(bot, chat_id, actor, missing, errors=()):
         lines.extend(f"• Не удалось назначить владельца бота: {esc(error)}" for error in errors)
     try:
         await bot.send_message(chat_id, "\n".join(lines))
+        await db.x("INSERT INTO managed_chats(chat_id,notice_state) VALUES(?,?) "
+                   "ON CONFLICT(chat_id) DO UPDATE SET notice_state=excluded.notice_state", (chat_id, signature))
     except Exception:
         log.exception("could not report missing bot rights in chat %s", chat_id)
 
 
-async def ensure_owner_admin(bot, chat_id, actor=None):
+async def ensure_owner_admin(bot, chat_id, actor=None, bot_member=None):
     """Promote configured bot owners and set their Telegram admin title."""
-    try:
-        bot_member = await bot.get_chat_member(chat_id, bot.id)
-    except Exception:
-        log.exception("could not inspect bot rights in chat %s", chat_id)
-        required = list(BOT_RIGHT_LABELS)
-        if not config.OWNER_IDS:
-            required.remove("can_promote_members")
-        await _report_bot_setup(bot, chat_id, actor, required)
-        return
+    if bot_member is None:
+        try:
+            bot_member = await bot.get_chat_member(chat_id, bot.id)
+        except Exception:
+            log.exception("could not inspect bot rights in chat %s", chat_id)
+            required = [right for right in BOT_RIGHT_LABELS
+                        if config.OWNER_IDS or right in BASE_BOT_RIGHTS]
+            await _report_bot_setup(bot, chat_id, actor, required)
+            return
 
-    required = dict(BOT_RIGHT_LABELS)
-    if not config.OWNER_IDS:
-        required.pop("can_promote_members")
+    required = {right: label for right, label in BOT_RIGHT_LABELS.items()
+                if config.OWNER_IDS or right in BASE_BOT_RIGHTS}
     missing = [right for right in required
                if bot_member.status != "administrator" or not getattr(bot_member, right, False)]
     if missing:
@@ -84,9 +96,15 @@ async def ensure_owner_admin(bot, chat_id, actor=None):
     for uid in config.OWNER_IDS:
         try:
             member = await bot.get_chat_member(chat_id, uid)
-            if member.status in ("left", "kicked", "restricted"):
+            if member.status in ("left", "kicked") or (
+                member.status == "restricted" and not getattr(member, "is_member", False)
+            ):
                 continue
-            if member.status != "creator" and member.status != "administrator":
+            needs_promotion = member.status != "creator" and (
+                member.status != "administrator"
+                or any(not getattr(member, right, False) for right in OWNER_ADMIN_RIGHTS)
+            )
+            if needs_promotion:
                 await bot.promote_chat_member(chat_id, uid, **OWNER_ADMIN_RIGHTS)
             if member.status != "creator" and getattr(member, "custom_title", None) != "tex.adm":
                 try:
@@ -99,15 +117,68 @@ async def ensure_owner_admin(bot, chat_id, actor=None):
             errors.append(f"{uid}: {e}")
     if errors:
         await _report_bot_setup(bot, chat_id, actor, (), errors)
+    else:
+        await db.x("UPDATE managed_chats SET notice_state='' WHERE chat_id=?", (chat_id,))
+
+
+async def _restore_banned_owners(bot, chat_id):
+    for uid in config.OWNER_IDS:
+        try:
+            member = await bot.get_chat_member(chat_id, uid)
+        except Exception:
+            log.exception("could not check bot owner %s in chat %s", uid, chat_id)
+            continue
+        if member.status != "kicked":
+            continue
+        try:
+            await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
+            user = member.user
+            tag = f"@{user.username}" if user.username else mention(uid, user.full_name)
+            await bot.send_message(chat_id, f"⚠️ Владельца бота {tag} нельзя банить. Бан снят.")
+        except Exception:
+            log.exception("could not restore bot owner %s in chat %s", uid, chat_id)
+
+
+async def check_group_health(bot, chat_id, actor=None):
+    """Recheck bot permissions and configured owner bans in a tracked group."""
+    try:
+        bot_member = await bot.get_chat_member(chat_id, bot.id)
+    except Exception:
+        log.exception("could not inspect bot membership in chat %s", chat_id)
+        return
+    if bot_member.status in ("left", "kicked"):
+        await db.x("DELETE FROM managed_chats WHERE chat_id=?", (chat_id,))
+        return
+    await _restore_banned_owners(bot, chat_id)
+    await ensure_owner_admin(bot, chat_id, actor, bot_member)
+
+
+async def check_managed_chats(bot):
+    for row in await db.q("SELECT chat_id, added_by FROM managed_chats ORDER BY chat_id"):
+        actor = None
+        if row["added_by"]:
+            actor = SimpleNamespace(id=row["added_by"], full_name=await user_name(row["added_by"]))
+        try:
+            await check_group_health(bot, row["chat_id"], actor)
+        except Exception:
+            log.exception("group health check failed for chat %s", row["chat_id"])
+        await asyncio.sleep(0.2)
 
 
 async def on_my_chat_member(upd, bot):
     """Check bot permissions when it is added to a group or promoted."""
     if upd.chat.type not in ("group", "supergroup"):
         return
-    if upd.new_chat_member.user.id != bot.id or upd.new_chat_member.status not in ("member", "administrator"):
+    if upd.new_chat_member.user.id != bot.id:
         return
-    await ensure_owner_admin(bot, upd.chat.id, upd.from_user)
+    if upd.new_chat_member.status in ("left", "kicked"):
+        await db.x("DELETE FROM managed_chats WHERE chat_id=?", (upd.chat.id,))
+        return
+    await db.x("INSERT INTO managed_chats(chat_id,title,added_by) VALUES(?,?,?) "
+               "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, "
+               "added_by=COALESCE(excluded.added_by,managed_chats.added_by)",
+               (upd.chat.id, upd.chat.title or "", upd.from_user.id if upd.from_user else None))
+    await check_group_health(bot, upd.chat.id, upd.from_user)
 
 
 def join_closed():
@@ -405,6 +476,26 @@ async def notify_owners(bot, text):
 
 
 async def startup_sync(bot):
+    known_chats = {row["chat_id"]: "" for row in await db.q("SELECT DISTINCT chat_id FROM members")}
+    for team in config.TEAMS.values():
+        if team["chat_id"]:
+            known_chats[team["chat_id"]] = team["title"]
+    for chat_id, title in known_chats.items():
+        try:
+            member = await bot.get_chat_member(chat_id, bot.id)
+        except Exception:
+            log.exception("could not check configured group %s during startup", chat_id)
+            continue
+        if member.status in ("left", "kicked"):
+            continue
+        await db.x("INSERT INTO managed_chats(chat_id,title) VALUES(?,?) "
+                   "ON CONFLICT(chat_id) DO UPDATE SET title=CASE WHEN excluded.title<>'' "
+                   "THEN excluded.title ELSE managed_chats.title END", (chat_id, title))
+        row = await db.one("SELECT added_by FROM managed_chats WHERE chat_id=?", (chat_id,))
+        actor = None
+        if row and row["added_by"]:
+            actor = SimpleNamespace(id=row["added_by"], full_name=await user_name(row["added_by"]))
+        await check_group_health(bot, chat_id, actor)
     report = await sync_members(bot)
     text, bad = _report_text(report, "🔄 Синхронизация при запуске")
     if bad:  # при запуске пишем только о проблемах
@@ -481,8 +572,11 @@ async def on_chat_member(upd, bot):
             await bot.send_message(upd.chat.id, f"⚠️ Владельца бота {tag} нельзя банить.")
         except Exception:
             log.exception("could not restore bot owner %s in chat %s", uid, upd.chat.id)
-    if uid in config.OWNER_IDS and st in ("member", "administrator"):
-        await ensure_owner_admin(bot, upd.chat.id, upd.from_user)
+    is_present_owner = st in ("member", "administrator", "creator") or (
+        st == "restricted" and getattr(upd.new_chat_member, "is_member", False)
+    )
+    if uid in config.OWNER_IDS and is_present_owner:
+        await check_group_health(bot, upd.chat.id, upd.from_user)
     if st in ("member", "administrator", "creator", "restricted"):
         await db.touch_user(uid, user.full_name, user.username)
         await db.add_member(upd.chat.id, uid)
@@ -500,8 +594,12 @@ async def on_chat_member(upd, bot):
 
 
 async def scheduler(bot):
+    last_health_check = 0
     while True:
         try:
+            if time.monotonic() - last_health_check >= HEALTH_CHECK_INTERVAL:
+                await check_managed_chats(bot)
+                last_health_check = time.monotonic()
             for t in config.TEAMS.values():
                 if t["chat_id"]:
                     schedule_enforce(bot, t["chat_id"])

@@ -9,6 +9,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(user_id BIGINT PRIMARY KEY, name TEXT, username TEXT);
 CREATE INDEX IF NOT EXISTS ix_users_un ON users(username);
 CREATE TABLE IF NOT EXISTS members(chat_id BIGINT, user_id BIGINT, PRIMARY KEY(chat_id,user_id));
+CREATE TABLE IF NOT EXISTS managed_chats(chat_id BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+    added_by BIGINT, notice_state TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS settings(chat_id BIGINT, key TEXT, value TEXT, PRIMARY KEY(chat_id,key));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS lists(chat_id BIGINT, num INTEGER, template TEXT, state TEXT,
